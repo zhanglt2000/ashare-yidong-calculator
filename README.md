@@ -4,12 +4,11 @@
 
 > 本仓库是 Python 版 `yidong_calc_core` 的 Kotlin/Android 移植，内置共享计算核心的 Golden Test 保证与 Python 版结果一致。
 
-<!-- TODO: 截图。建议在 docs/ 下放 2-3 张手机截图后取消注释
 <p align="center">
-  <img src="docs/screenshots/input.png" width="240" alt="输入界面"/>
-  <img src="docs/screenshots/report.png" width="240" alt="计算报告"/>
+  <img src="docs/screenshots/overview.jpg" width="260" alt="主界面与结构化报告：窗口余量、今日/明日触线与安全价"/>
+  <img src="docs/screenshots/strategy.jpg" width="260" alt="尾盘策略与连板测算摘要"/>
+  <img src="docs/screenshots/detail.jpg" width="260" alt="完整计算明细：最敏感起算日、滚动触线、绑定诊断"/>
 </p>
--->
 
 ## 特性
 
