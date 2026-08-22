@@ -1,0 +1,194 @@
+package com.zhanglt2000.yidong.engine
+
+/**
+ * One completed daily bar.  The engine only needs [tradeDate] and [close],
+ * but the other fields are kept in the input contract so a data layer can
+ * pass through the complete Tencent/Tushare-compatible bar without losing
+ * information.
+ */
+data class DailyBar(
+    val tradeDate: String,
+    val close: Double,
+    val preClose: Double? = null,
+    val open: Double? = null,
+    val high: Double? = null,
+    val low: Double? = null,
+    val volume: Double? = null,
+)
+
+/** A same-day stock quote. */
+data class RealtimeQuote(
+    val tradeDate: String,
+    val price: Double,
+    val preClose: Double,
+    val source: String = "实时",
+    val fetchedAt: String? = null,
+)
+
+/** A same-day index quote.  Indices do not need a previous close here. */
+data class IndexRealtimeQuote(
+    val tradeDate: String,
+    val price: Double,
+    val source: String = "实时",
+    val fetchedAt: String? = null,
+)
+
+/**
+ * The runtime supplies this list in ascending order.  No weekend/holiday
+ * inference is performed anywhere in the engine.
+ */
+data class TradingCalendar(
+    val openTradeDates: List<String>,
+) {
+    init {
+        require(openTradeDates.zipWithNext().all { (a, b) -> a < b }) {
+            "openTradeDates must be strictly ascending"
+        }
+    }
+
+    fun through(inclusiveDate: String): List<String> =
+        openTradeDates.filter { it <= inclusiveDate }
+
+    fun lastOnOrBefore(date: String): String? =
+        openTradeDates.lastOrNull { it <= date }
+}
+
+/**
+ * All values needed by the deterministic calculation.  [asOfDate] is
+ * supplied by the data layer; it deliberately replaces datetime.now() so a
+ * calculation is reproducible in tests and on the phone.
+ *
+ * [calendar] may contain future dates.  The base calculation uses dates up
+ * to [asOfDate], while the 20-day path uses the future tail when it contains
+ * a complete horizon.
+ */
+data class YidongInput(
+    val stockCode: String,
+    val asOfDate: String,
+    val calendar: TradingCalendar,
+    val stockBars: List<DailyBar>,
+    val indexBars: List<DailyBar>,
+    val indexCode: String? = null,
+    val stockName: String? = null,
+    val stockRealtime: RealtimeQuote? = null,
+    val indexRealtime: IndexRealtimeQuote? = null,
+    val dailySourceLabel: String = "日线",
+    val recentCloseSourceLabel: String = "最近收盘",
+    val boardHorizon: Int = 20,
+)
+
+data class CalculationRule(
+    val window: Int,
+    val threshold: Double,
+    val label: String,
+)
+
+data class TriggerPrices(
+    val trigger: Double,
+    val safe: Double,
+)
+
+data class WindowResult(
+    val label: String,
+    val threshold: Double,
+    val baseDate: String,
+    val basePrice: Double,
+    val baseIndex: Double,
+    val currentIndex: Double,
+    val indexChange: Double,
+    val deviation: Double,
+    val rawTrigger: Double,
+    val trigger: Double,
+    val safe: Double,
+    val baseDateTomorrow: String,
+    val basePriceTomorrow: Double,
+    val rawTriggerTomorrow: Double,
+    val triggerTomorrow: Double,
+    val safeTomorrow: Double,
+    val baseOffset: Int,
+    val baseOffsetTomorrow: Int,
+)
+
+/**
+ * A confirmed (or same-day realtime) transition from below a rule threshold to
+ * at/above it.  This is a recent-event marker, not a claim that the exchange
+ * indicator remains active; every trigger is shown for 10 subsequent trading
+ * days so a 30-day calculation window is not mistaken for 30 days of validity.
+ */
+data class RecentTrigger(
+    val ruleLabel: String,
+    val triggerDate: String,
+    val threshold: Double,
+    val deviation: Double,
+    val tradingDaysAgo: Int,
+    val displayTradingDays: Int,
+    val displayThroughDate: String?,
+    val isRealtime: Boolean,
+)
+
+data class TailStrategy(
+    val binding: WindowResult,
+    val tomorrowBinding: WindowResult,
+    val trigger: Double,
+    val safeHighest: Double,
+    val saferBuy: Double,
+    val triggerTomorrow: Double,
+    val safeTomorrow: Double,
+    val nextLimitUp: Double,
+)
+
+data class BoardPathRow(
+    val date: String,
+    val safe: Double,
+    val limitUp: Double,
+    val close: Double,
+    val isBoard: Boolean,
+    val bindLabel: String,
+    val bindBase: String,
+    val cumulativeChange: Double,
+)
+
+data class BoardPathJump(
+    val previousBindBase: String,
+    val dayOffset: Int,
+    val date: String,
+    val previousSafe: Double,
+    val newSafe: Double,
+)
+
+data class BoardPathResult(
+    val rows: List<BoardPathRow>,
+    val leadCount: Int,
+    val longestCount: Int,
+    val longestStartIndex: Int,
+    val firstJump: BoardPathJump?,
+    val tenDayThreshold: Double,
+    val coldStartCeiling: Int,
+)
+
+/**
+ * A complete calculation result.  An error is represented as data so a UI
+ * can show a friendly report without catching a network/data-layer exception.
+ */
+data class YidongResult(
+    val stockCode: String,
+    val stockName: String,
+    val indexCode: String,
+    val limitPct: Double,
+    val today: String? = null,
+    val mode: String? = null,
+    val priceNow: Double? = null,
+    val preClose: Double? = null,
+    val limitUp: Double? = null,
+    val indexNow: Double? = null,
+    val indexNowSource: String? = null,
+    val rules: List<CalculationRule> = emptyList(),
+    val windowResults: List<WindowResult> = emptyList(),
+    val recentTriggers: List<RecentTrigger> = emptyList(),
+    val tailStrategy: TailStrategy? = null,
+    val boardPath: BoardPathResult? = null,
+    val warningsBeforeHeader: List<String> = emptyList(),
+    val insufficientRuleWarnings: List<String> = emptyList(),
+    val boardPathSkipReason: String? = null,
+    val error: String? = null,
+)

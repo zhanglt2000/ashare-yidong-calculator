@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">异动计算器·本地版</string>
+    <string name="local_badge">本地引擎</string>
+    <string name="code_hint">输入股票代码，如 603065</string>
+    <string name="calculate">计算</string>
+    <string name="calculating_button">测算中…</string>
+    <string name="recent_codes">最近查询</string>
+    <string name="no_history">暂无查询记录</string>
+    <string name="ready_status">准备就绪 · 本地引擎 · 腾讯优先/新浪备用</string>
+    <string name="report_title">测算报告</string>
+    <string name="copy_report">复制报告</string>
+    <string name="report_placeholder">输入 6 位股票代码后点击“计算”。\n\n行情由手机直接获取，计算在本机完成，不经过云函数。</string>
+    <string name="invalid_code">请输入 6 位股票代码，可带 .SH / .SZ / .BJ 后缀。</string>
+    <string name="calculating_status">正在准备本地计算 · %1$s</string>
+    <string name="calculating_report">正在准备 %1$s 的本地测算……</string>
+    <string name="completed_status">计算完成 · %1$s</string>
+    <string name="engine_unavailable_status">本地数据暂不可用，未生成测算结果</string>
+    <string name="failure_status">本地计算失败，请检查网络或行情数据</string>
+    <string name="failure_report">本次计算失败\n\n%1$s</string>
+    <string name="unknown_error">未知错误</string>
+    <string name="copied">报告已复制</string>
+</resources>
