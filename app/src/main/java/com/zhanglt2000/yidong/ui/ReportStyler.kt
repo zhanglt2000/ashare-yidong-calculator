@@ -18,13 +18,13 @@ object ReportStyler {
     private val PRICE_LINE_KEYWORDS = listOf("触线", "安全", "价格:", "涨停:", "挂价", "✅余")
 
     fun style(context: Context, text: CharSequence): CharSequence {
-        val primary = context.getColor(com.zhanglt2000.yidong.R.color.yidong_text_primary)
-        val secondary = context.getColor(com.zhanglt2000.yidong.R.color.yidong_text_secondary)
-        val muted = context.getColor(com.zhanglt2000.yidong.R.color.yidong_text_muted)
-        val accent = context.getColor(com.zhanglt2000.yidong.R.color.yidong_accent_soft)
-        val danger = context.getColor(com.zhanglt2000.yidong.R.color.yidong_danger)
-        val safe = context.getColor(com.zhanglt2000.yidong.R.color.yidong_safe)
-        val warn = context.getColor(com.zhanglt2000.yidong.R.color.yidong_warn)
+        val primary = AppTheme.color(context, com.zhanglt2000.yidong.R.color.yidong_text_primary)
+        val secondary = AppTheme.color(context, com.zhanglt2000.yidong.R.color.yidong_text_secondary)
+        val muted = AppTheme.color(context, com.zhanglt2000.yidong.R.color.yidong_text_muted)
+        val accent = AppTheme.color(context, com.zhanglt2000.yidong.R.color.yidong_accent_soft)
+        val danger = AppTheme.color(context, com.zhanglt2000.yidong.R.color.yidong_danger)
+        val safe = AppTheme.color(context, com.zhanglt2000.yidong.R.color.yidong_safe)
+        val warn = AppTheme.color(context, com.zhanglt2000.yidong.R.color.yidong_warn)
 
         val spanned = SpannableString(text)
         var offset = 0

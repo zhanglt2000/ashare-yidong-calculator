@@ -58,6 +58,20 @@ object MarketSessionPolicy {
     private val realtimeStart = LocalTime.of(9, 15)
     private val dailyCloseReady = LocalTime.of(15, 30)
 
+    /** Forecast dates change at the market close, independently of daily-feed readiness. */
+    fun boardStartDate(
+        calendar: com.zhanglt2000.yidong.data.TradingCalendar,
+        requestedAtEpochMillis: Long,
+    ): String {
+        val now = Instant.ofEpochMilli(requestedAtEpochMillis).atZone(shanghaiZone)
+        val date = now.toLocalDate().format(ymd)
+        calendar.requireCoveredThrough(date)
+        if (calendar.isOpen(date) && now.toLocalTime() < LocalTime.of(15, 0)) return date
+        // The engine will skip only the path if the future calendar is exhausted.
+        return calendar.openDates.firstOrNull { it > date }
+            ?: now.toLocalDate().plusDays(1).format(ymd)
+    }
+
     fun evaluationDate(
         calendar: com.zhanglt2000.yidong.data.TradingCalendar,
         requestedAtEpochMillis: Long,
@@ -191,12 +205,13 @@ class LocalAnalysisController(
                 },
                 dailySourceLabel = "${indexHistory.source.displayName}日线",
                 recentCloseSourceLabel = "${indexHistory.source.displayName}最近收盘",
+                boardStartDate = MarketSessionPolicy.boardStartDate(calendar, request.requestedAtEpochMillis),
             ),
         )
         engineResult.error?.let { return AnalysisResult.Failure(it) }
 
         return AnalysisResult.Report(
-            text = YidongReportFormatter.format(engineResult),
+            text = YidongReportFormatter.format(engineResult, includePricePercent = true),
             generatedAtEpochMillis = System.currentTimeMillis(),
             dataStatus = dataStatus(stockHistory, indexHistory, realtimeForCalculation, needsRealtime),
             structured = engineResult,

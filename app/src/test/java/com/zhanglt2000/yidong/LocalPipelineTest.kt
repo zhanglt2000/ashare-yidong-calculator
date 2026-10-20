@@ -24,6 +24,96 @@ import org.junit.Test
 
 class LocalPipelineTest {
     @Test
+    fun boardStartsTodayUntil1500ThenSkipsWeekendAndFixtureHoliday() {
+        val calendar = forecastCalendar()
+        for ((hour, minute) in listOf(0 to 0, 8 to 30, 9 to 14, 9 to 15, 9 to 30, 11 to 30, 14 to 59)) {
+            check(MarketSessionPolicy.boardStartDate(calendar, shanghaiMillis(2026, 3, 20, hour, minute)) == "20260320")
+        }
+        for ((hour, minute) in listOf(15 to 0, 15 to 29, 15 to 30, 23 to 59)) {
+            check(MarketSessionPolicy.boardStartDate(calendar, shanghaiMillis(2026, 3, 20, hour, minute)) == "20260324")
+        }
+        for (day in 21..23) {
+            check(MarketSessionPolicy.boardStartDate(calendar, shanghaiMillis(2026, 3, day, 0, 0)) == "20260324")
+        }
+    }
+
+    @Test
+    fun forecastUsesShanghaiTimeRegardlessOfPhoneTimezone() {
+        val original = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/New_York"))
+            val calendar = forecastCalendar()
+            check(MarketSessionPolicy.boardStartDate(calendar, shanghaiMillis(2026, 3, 19, 23, 59)) == "20260320")
+            check(MarketSessionPolicy.boardStartDate(calendar, shanghaiMillis(2026, 3, 20, 0, 0)) == "20260320")
+            check(MarketSessionPolicy.boardStartDate(calendar, shanghaiMillis(2026, 3, 20, 15, 0)) == "20260324")
+        } finally { java.util.TimeZone.setDefault(original) }
+    }
+
+    @Test
+    fun preOpenAndIntradayIncludeTodayAndUsePreviousCloseForFirstLimit() {
+        val calendar = forecastCalendar()
+        for (hour in listOf(0, 8, 10, 14)) {
+            val result = forecastReport(calendar, hour, 0)
+            val board = requireNotNull(result.structured!!.boardPath)
+            check(board.rows.first().date == "20260320")
+            check(board.referenceDate == "20260319")
+            check(board.rows.size == 20)
+            val expectedPrevious = if (hour < 9) result.structured!!.priceNow!! else 13.3
+            check(kotlin.math.abs(board.referencePrice!! - expectedPrevious) < 1e-8)
+            val expectedLimit = com.zhanglt2000.yidong.engine.YidongConventions.round2(expectedPrevious * 1.1)
+            check(kotlin.math.abs(board.rows.first().limitUp - expectedLimit) < 1e-8)
+            check(result.text.contains("起算 20260320（第1板）"))
+            println("BOARD_AUDIT $hour:00 start=${board.rows.first().date} base=${board.referenceDate}@${board.referencePrice} limit=${board.rows.first().limitUp}")
+        }
+    }
+
+    @Test
+    fun afterCloseStartsNextSessionWithCurrentCloseInsteadOfYesterday() {
+        val calendar = forecastCalendar()
+        for (hour in listOf(15, 16, 23)) {
+            val result = forecastReport(calendar, hour, 0)
+            val board = requireNotNull(result.structured!!.boardPath)
+            check(board.rows.first().date == "20260324")
+            check(board.referenceDate == "20260320")
+            check(board.referencePrice == result.structured!!.priceNow)
+            val expectedLimit = com.zhanglt2000.yidong.engine.YidongConventions.round2(result.structured!!.priceNow!! * 1.1)
+            check(kotlin.math.abs(board.rows.first().limitUp - expectedLimit) < 1e-8)
+            println("BOARD_AUDIT $hour:00 start=${board.rows.first().date} base=${board.referenceDate}@${board.referencePrice} limit=${board.rows.first().limitUp}")
+        }
+    }
+
+    @Test
+    fun missingClosingDataSkipsForecastInsteadOfInventingClosingBase() {
+        val calendar = forecastCalendar()
+        val result = LocalAnalysisController(
+            TradingCalendarSource { calendar },
+            object : RealtimeQuoteRepository {
+                override fun fetch(request: RealtimeRequest): RealtimeSnapshot =
+                    throw com.zhanglt2000.yidong.data.MarketDataException("offline fixture")
+            },
+            FakeHistory(calendar),
+        ).calculate(AnalysisRequest("600664", shanghaiMillis(2026, 3, 20, 15, 0)))
+        check(result is AnalysisResult.Report)
+        check(result.structured!!.boardPath == null)
+        check(result.structured!!.boardPathSkipReason!!.contains("缺少20260320 的收盘基准"))
+    }
+
+    private fun forecastCalendar(): TradingCalendar {
+        // March 23 is deliberately excluded to exercise a synthetic market holiday.
+        val dates = (0L..180L).map { LocalDate.of(2026, 1, 1).plusDays(it) }
+            .filter { it.dayOfWeek.value <= 5 && it != LocalDate.of(2026, 3, 23) }
+            .map { it.format(DateTimeFormatter.BASIC_ISO_DATE) }
+        return TradingCalendar(dates, "20260101", "20260630")
+    }
+
+    private fun forecastReport(calendar: TradingCalendar, hour: Int, minute: Int): AnalysisResult.Report {
+        val result = LocalAnalysisController(TradingCalendarSource { calendar }, FakeRealtime(), FakeHistory(calendar))
+            .calculate(AnalysisRequest("600664", shanghaiMillis(2026, 3, 20, hour, minute)))
+        check(result is AnalysisResult.Report) { "Unexpected report: $result" }
+        return result
+    }
+
+    @Test
     fun marketSessionPolicySeparatesPreOpenLiveAndAfterClose() {
         val calendar = TradingCalendar(
             openDates = listOf("20260814", "20260817", "20260818"),
@@ -89,6 +179,8 @@ class LocalPipelineTest {
         check(result.text.contains("测试股份 (600664.SH)"))
         check(result.text.contains("实时(腾讯)"))
         check(result.text.contains("尾盘策略"))
+        check(result.text.contains("价格旁 pct 均较昨收 13.30"))
+        check(result.text.contains("（较昨收 "))
         check(result.dataStatus.contains("本地引擎"))
         check(result.dataStatus.contains("个股腾讯实时"))
         check(realtime.calls == 1)

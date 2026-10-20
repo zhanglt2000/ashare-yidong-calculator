@@ -414,6 +414,8 @@ object YidongEngine {
             limitPct = limitPct,
             rules = rules,
             horizon = input.boardHorizon,
+            startDate = input.boardStartDate,
+            previousClose = pPre,
         )
 
         return baseResult.copy(
@@ -550,13 +552,31 @@ object YidongEngine {
         limitPct: Double,
         rules: List<CalculationRule>,
         horizon: Int,
+        startDate: String?,
+        previousClose: Double,
     ): BoardOutcome {
         val td = calendar.openTradeDates
         if (horizon <= 0) {
             return BoardOutcome(null, "连板测算 horizon 无效")
         }
-        val boardToday = calendar.lastOnOrBefore(today)
-            ?: return BoardOutcome(null, "交易日历无法定位当前交易日")
+        val boardToday = if (startDate == null) {
+            calendar.lastOnOrBefore(today)
+                ?: return BoardOutcome(null, "交易日历无法定位当前交易日")
+        } else {
+            val firstPosition = td.indexOfFirst { it >= startDate }
+            if (firstPosition < 1) return BoardOutcome(null, "交易日历无法定位连板起算日及其上一交易日")
+            td[firstPosition - 1]
+        }
+        if (boardToday > today) {
+            return BoardOutcome(null, "行情仅截至$today，缺少$boardToday 的收盘基准，已跳过连板路径")
+        }
+        // Intraday paths include today, so their first limit must use yesterday's close.
+        // The live stock price must not be treated as yesterday's close.
+        val anchorPrice = if (boardToday < today) previousClose else currentPrice
+        val anchorIndex = if (boardToday < today) {
+            indexBars.lastOrNull { it.tradeDate <= boardToday }?.close
+                ?: return BoardOutcome(null, "缺少连板起算日前的指数收盘基准")
+        } else currentIndex
         val tPos = td.indexOf(boardToday)
         if (tPos < 0) {
             return BoardOutcome(null, "交易日历无法定位当前交易日")
@@ -585,8 +605,8 @@ object YidongEngine {
                     if (lastIndex != null) index[date] = lastIndex!!
                 }
                 date == boardToday -> {
-                    price[date] = currentPrice
-                    index[date] = currentIndex
+                    price[date] = anchorPrice
+                    index[date] = anchorIndex
                 }
                 else -> index[date] = currentIndex
             }
@@ -631,7 +651,7 @@ object YidongEngine {
                 isBoard = isBoard,
                 bindLabel = bindLabel,
                 bindBase = bindBase,
-                cumulativeChange = (close / currentPrice - 1.0) * 100.0,
+                cumulativeChange = (close / anchorPrice - 1.0) * 100.0,
             )
         }
         if (rows.isEmpty()) {
@@ -691,6 +711,8 @@ object YidongEngine {
                 firstJump = firstJump,
                 tenDayThreshold = tenDayThreshold,
                 coldStartCeiling = coldStartCeiling,
+                referenceDate = if (startDate != null) boardToday else null,
+                referencePrice = if (startDate != null) anchorPrice else null,
             ),
             null,
         )

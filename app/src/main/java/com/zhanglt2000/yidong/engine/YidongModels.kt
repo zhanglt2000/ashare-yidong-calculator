@@ -75,6 +75,8 @@ data class YidongInput(
     val dailySourceLabel: String = "日线",
     val recentCloseSourceLabel: String = "最近收盘",
     val boardHorizon: Int = 20,
+    /** First simulated session; null retains the reference engine's next-session convention. */
+    val boardStartDate: String? = null,
 )
 
 data class CalculationRule(
@@ -164,6 +166,8 @@ data class BoardPathResult(
     val firstJump: BoardPathJump?,
     val tenDayThreshold: Double,
     val coldStartCeiling: Int,
+    val referenceDate: String? = null,
+    val referencePrice: Double? = null,
 )
 
 /**

@@ -33,14 +33,17 @@ if ($LASTEXITCODE -ne 0) {
 
 Push-Location "${driveLetter}:\"
 try {
-    # Keep every build path ASCII-safe while reusing the checked local caches.
-    # The previous TEMP-based Gradle home downloaded Gradle again on every
-    # clean machine/session even when .gradle-user-home already contained it.
-    $env:GRADLE_USER_HOME = "${driveLetter}:\.gradle-user-home"
+    # The mapped project path stays ASCII-safe; reuse the shared Gradle cache.
+    $env:GRADLE_USER_HOME = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".gradle"
     $env:ANDROID_USER_HOME = "${driveLetter}:\.android-build"
     $env:TEMP = "${driveLetter}:\.gradle-tmp"
     $env:TMP = $env:TEMP
     New-Item -ItemType Directory -Force -Path $env:TEMP,$env:ANDROID_USER_HOME | Out-Null
+
+    if (-not $env:ANDROID_HOME) {
+        $sdk = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Android\Sdk"
+        if (Test-Path -LiteralPath $sdk) { $env:ANDROID_HOME = $sdk }
+    }
 
     # Reuse the developer's established debug signing identity so an APK built
     # through this ASCII-path helper can update the version already on-device.
