@@ -231,6 +231,38 @@ interface HistoricalDataSource {
     fun fetch(request: HistoricalRequest): HistoricalSeries
 }
 
+data class IntradayPoint(
+    val timeHhmm: String,
+    val price: Double,
+    val avgPrice: Double? = null
+) {
+    init {
+        require(price.isFinite() && price > 0.0) { "intraday price must be finite and positive" }
+        require(avgPrice == null || (avgPrice.isFinite() && avgPrice > 0.0)) { "intraday avgPrice is dirty" }
+    }
+}
+
+data class IntradaySeries(
+    val code: String,
+    val tradeDateYmd: String,
+    val preClose: Double,
+    val sourceName: String,
+    val points: List<IntradayPoint>,
+    val fetchedAtMillis: Long
+) {
+    init {
+        MarketSymbols.canonicalCode(code)
+        DateTokens.normalize(tradeDateYmd)
+        require(preClose.isFinite() && preClose > 0.0) { "preClose must be finite and positive" }
+        require(points.isNotEmpty()) { "intraday points must not be empty" }
+        require(fetchedAtMillis >= 0L) { "fetchedAtMillis must not be negative" }
+    }
+}
+
+interface IntradayDataSource {
+    fun fetch(code: String, fallbackPreClose: Double): IntradaySeries
+}
+
 open class MarketDataException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
 class RealtimeUnavailableException(

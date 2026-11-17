@@ -2,33 +2,46 @@
 <resources>
     <string name="app_name">异动计算器</string>
     <string name="screen_title">异动计算器</string>
-    <string name="screen_subtitle">异动窗口 · 触线价格 · 连板测算</string>
-    <string name="empty_title">看清价格，走稳每一步</string>
-    <string name="empty_subtitle">异动边界与下一步空间，一目了然</string>
-    <string name="empty_caption">试试输入「常山北明」或「csbm」</string>
+    <string name="screen_subtitle">追踪 10 / 30 日偏离边界与尾盘安全挂价</string>
+    <string name="empty_title">看清临界，走稳每一步</string>
+    <string name="empty_subtitle">把触线红线与安全上限放在眼前</string>
+    <string name="empty_caption">试试看</string>
     <string name="code_hint">代码 / 名称 / 首字母</string>
     <string name="choose_theme">主题</string>
-    <string name="theme_panel_title">选择主题</string>
+    <string name="theme_panel_title">选择主题风格</string>
+    <string name="theme_group_light">浅色风格</string>
+    <string name="theme_group_dark">深色风格</string>
     <string name="theme_selected">，已选择</string>
     <string name="search_code_market">%1$s · %2$s</string>
-    <string name="cover_eyebrow" translatable="false">PRICE BOUNDARY</string>
     <string name="search_loading">正在检索…</string>
     <string name="search_failed">检索暂不可用，请重试或输入六位股票代码</string>
     <string name="search_empty">未找到匹配的 A 股，请尝试完整名称或六位代码</string>
     <string name="search_match">%1$s · %2$s · %3$s · %4$s</string>
-    <string-array name="cover_features"><item>10 / 30 日异动窗口</item><item>触线价格与安全空间</item><item>尾盘策略与连板测算</item></string-array>
-    <string-array name="cover_descriptions"><item>跟踪偏离，识别当下的临界</item><item>对照今日与明日的价格边界</item><item>把下一步的空间放在眼前</item></string-array>
+    <string-array name="cover_features">
+        <item>10 / 30 日异动窗口</item>
+        <item>触线价格与安全空间</item>
+        <item>尾盘策略与连板窗口</item>
+    </string-array>
+    <string-array name="cover_descriptions">
+        <item>对照板块指数，实时核算累计偏离余量</item>
+        <item>精确到分的今日与明日价格边界及涨跌幅</item>
+        <item>集合竞价挂单参考与最多连续满板测算</item>
+    </string-array>
     <string name="calculate">计算</string>
     <string name="calculating_button">测算中…</string>
+    <string name="clear_input">清空输入</string>
+    <string name="clear_history">清空</string>
     <string name="no_history">暂无查询记录</string>
-    <string name="ready_status">支持名称、代码与首字母检索</string>
+    <string name="ready_status">支持名称、六位代码与拼音首字母检索</string>
     <string name="report_title">测算报告</string>
     <string name="copy_report">复制报告</string>
-    <string name="report_placeholder">10 日 / 30 日异动窗口\n今日触线与安全价格\n尾盘策略与连板测算</string>
+    <string name="auto_refresh_off">15秒刷新</string>
+    <string name="auto_refresh_on">15秒刷新 · 开</string>
+    <string name="detail_hint">逐日表 · 绑定诊断</string>
     <string name="invalid_code">请输入股票代码、名称或拼音首字母。</string>
-    <string name="calculating_status">正在准备本地计算 · %1$s</string>
+    <string name="calculating_status">正在准备本地测算 · %1$s</string>
     <string name="calculating_report">正在准备 %1$s 的本地测算……</string>
-    <string name="completed_status">计算完成 · %1$s</string>
+    <string name="completed_status">测算完成 · %1$s</string>
     <string name="engine_unavailable_status">本地数据暂不可用，未生成测算结果</string>
     <string name="failure_status">本地计算失败，请检查网络或行情数据</string>
     <string name="failure_report">本次计算失败\n\n%1$s</string>

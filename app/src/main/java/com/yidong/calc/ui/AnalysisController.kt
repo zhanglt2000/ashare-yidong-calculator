@@ -21,6 +21,7 @@ sealed interface AnalysisResult {
         val generatedAtEpochMillis: Long,
         val dataStatus: String,
         val structured: com.yidong.calc.engine.YidongResult? = null,
+        val intraday: com.yidong.calc.data.IntradaySeries? = null,
     ) : AnalysisResult
 
     data class Unavailable(

@@ -1,31 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 背景三层 -->
-    <color name="yidong_background">#F5F8FC</color>
+    <!-- 默认主题「霜蓝终端」静态回退色 -->
+    <color name="yidong_background">#F1F5FA</color>
     <color name="yidong_surface">#FFFFFF</color>
-    <color name="yidong_surface_raised">#EAF1F8</color>
+    <color name="yidong_surface_raised">#E8EFF8</color>
 
     <!-- 描边 -->
-    <color name="yidong_stroke">#DFE7F0</color>
-    <color name="yidong_stroke_strong">#C9D6E6</color>
+    <color name="yidong_stroke">#D6E1EF</color>
+    <color name="yidong_stroke_strong">#C2D2E6</color>
 
     <!-- 主色 -->
-    <color name="yidong_button">#10243B</color>
-    <color name="yidong_accent_soft">#007DA7</color>
-    <color name="yidong_badge_bg">#10243B</color>
+    <color name="yidong_button">#1B4B82</color>
+    <color name="yidong_accent_soft">#3C72AF</color>
+    <color name="yidong_badge_bg">#1B4B82</color>
 
     <!-- 文字三级 -->
-    <color name="yidong_text_primary">#172B43</color>
-    <color name="yidong_text_secondary">#465D76</color>
-    <color name="yidong_text_muted">#637890</color>
+    <color name="yidong_text_primary">#13233A</color>
+    <color name="yidong_text_secondary">#384F6D</color>
+    <color name="yidong_text_muted">#617691</color>
 
     <!-- 语义色 -->
-    <color name="yidong_danger">#C04457</color>
-    <color name="yidong_safe">#137867</color>
-    <color name="yidong_warn">#966014</color>
-    <color name="yidong_hero_text">#F0F6FF</color>
-    <color name="yidong_hero_muted">#A9BFD8</color>
-    <color name="yidong_cyan">#5EDCF7</color>
-    <color name="yidong_hero_up">#FF98A7</color>
-    <color name="yidong_hero_down">#65D9BC</color>
+    <color name="yidong_danger">#C2324A</color>
+    <color name="yidong_safe">#0F785B</color>
+    <color name="yidong_warn">#A66510</color>
+    <color name="yidong_hero_text">#13233A</color>
+    <color name="yidong_hero_muted">#617691</color>
+    <color name="yidong_cyan">#1B4B82</color>
+    <color name="yidong_hero_up">#C2324A</color>
+    <color name="yidong_hero_down">#0F785B</color>
 </resources>
