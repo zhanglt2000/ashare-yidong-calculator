@@ -15,7 +15,8 @@ object YidongEngineTest {
         testDailyFallbackAndIndexFallback()
         testRecentTriggerRemainsVisibleAfterPriceFallsBack()
         testThirtyDayRuleAlsoUsesTenDayDisplayPeriod()
-        println("YidongEngineTest: 7 tests passed")
+        testTargetDateAdvancesCalculationToNextSession()
+        println("YidongEngineTest: 8 tests passed")
     }
 
     fun testCodeMappingAndThresholds() {
@@ -187,6 +188,63 @@ object YidongEngineTest {
         val thirtyDay = result.recentTriggers.single { it.ruleLabel == "30日200%" }
         assertEquals(10, thirtyDay.displayTradingDays)
         assertEquals(date(51), thirtyDay.displayThroughDate)
+    }
+
+    fun testTargetDateAdvancesCalculationToNextSession() {
+        val dates = (1..80).map(::date)
+        val stockBars = (1..45).map { day ->
+            DailyBar(
+                tradeDate = date(day),
+                close = when {
+                    day <= 35 -> 10.0
+                    day == 36 -> 12.0
+                    day == 45 -> 20.5
+                    else -> 12.5
+                },
+                preClose = if (day == 45) 12.5 else 10.0,
+            )
+        }
+        val indexBars = (1..45).map { day ->
+            DailyBar(tradeDate = date(day), close = 1000.0)
+        }
+        val input = YidongInput(
+            stockCode = "600664",
+            asOfDate = date(45),
+            calendar = TradingCalendar(dates),
+            stockBars = stockBars,
+            indexBars = indexBars,
+            boardStartDate = date(46),
+            targetDate = date(46),
+        )
+        val result = YidongEngine.calculate(input)
+
+        check(result.error == null) { "unexpected error: ${result.error}" }
+        assertEquals(date(46), result.today)
+        assertEquals(date(45), result.baselineDate)
+        assertNear(12.5, result.baselinePreClose!!)
+        assertNear(20.5, result.preClose!!)
+        assertNear(20.5, result.priceNow!!)
+        assertNear(22.55, result.limitUp!!)
+        // For date(46), 10-day window runs date(36)..date(45); base close is 12.0 -> safe 23.99.
+        val tenDay = result.windowResults.single { it.label == "10日100%" }
+        assertEquals(date(36), tenDay.baseDate)
+        assertNear(23.99, tenDay.safe)
+        // date(45) closed at 20.5 >= 20.0 (vs 10.0 at date(35)), so D+1 recent trigger shows.
+        val trigger = result.recentTriggers.single { it.ruleLabel == "10日100%" }
+        assertEquals(date(45), trigger.triggerDate)
+        assertEquals(1, trigger.tradingDaysAgo)
+        check(!trigger.isRealtime)
+        val board = requireNotNull(result.boardPath)
+        assertEquals(date(46), board.rows.first().date)
+        assertEquals(date(45), board.referenceDate)
+        assertNear(20.5, board.referencePrice!!)
+
+        val staleIndex = YidongEngine.calculate(input.copy(indexBars = indexBars.dropLast(1)))
+        check(staleIndex.error == null)
+        assertEquals("最近收盘", staleIndex.indexNowSource)
+        check(staleIndex.warningsBeforeHeader.any { it.contains(date(44)) })
+        check(staleIndex.recentTriggers.none { it.triggerDate == date(45) })
+        check(staleIndex.dodgeAnalysis == null)
     }
 
     private fun fixture(

@@ -136,16 +136,31 @@ class LocalPipelineTest {
         check(preOpen.asOfDateYmd == "20260814")
         check(!preOpen.isolateAsOfDateBar)
         check(!preOpen.allowRealtime)
+        check(preOpen.targetDateYmd == "20260817")
 
         val live = MarketSessionPolicy.evaluationDate(calendar, shanghaiMillis(2026, 8, 17, 10, 0))
         check(live.asOfDateYmd == "20260817")
         check(live.isolateAsOfDateBar)
         check(live.allowRealtime)
+        check(live.targetDateYmd == "20260817")
 
-        val afterClose = MarketSessionPolicy.evaluationDate(calendar, shanghaiMillis(2026, 8, 17, 16, 0))
+        val atCloseReady = MarketSessionPolicy.evaluationDate(calendar, shanghaiMillis(2026, 8, 17, 15, 30))
+        check(atCloseReady.asOfDateYmd == "20260817")
+        check(!atCloseReady.isolateAsOfDateBar)
+        check(atCloseReady.allowRealtime)
+        check(atCloseReady.targetDateYmd == "20260817")
+
+        val afterClose = MarketSessionPolicy.evaluationDate(calendar, shanghaiMillis(2026, 8, 17, 15, 31))
         check(afterClose.asOfDateYmd == "20260817")
         check(!afterClose.isolateAsOfDateBar)
         check(afterClose.allowRealtime)
+        check(afterClose.targetDateYmd == "20260818")
+
+        val evening = MarketSessionPolicy.evaluationDate(calendar, shanghaiMillis(2026, 8, 17, 16, 0))
+        check(evening.asOfDateYmd == "20260817")
+        check(!evening.isolateAsOfDateBar)
+        check(evening.allowRealtime)
+        check(evening.targetDateYmd == "20260818")
     }
 
     @Test
@@ -159,6 +174,7 @@ class LocalPipelineTest {
         check(weekend.asOfDateYmd == "20260814")
         check(!weekend.isolateAsOfDateBar)
         check(!weekend.allowRealtime)
+        check(weekend.targetDateYmd == "20260817")
     }
 
     @Test
@@ -215,19 +231,102 @@ class LocalPipelineTest {
             historicalDataSource = FakeHistory(calendar),
         )
 
+        val at1530 = controller.calculate(
+            AnalysisRequest(
+                normalizedCode = "600664",
+                requestedAtEpochMillis = shanghaiMillis(2026, 3, 20, 15, 30),
+            ),
+        )
+        check(at1530 is AnalysisResult.Report) { "unexpected result: $at1530" }
+        check(at1530.structured?.today == "20260320")
+        check(at1530.text.contains("20260320 [收盘]"))
+        check(!at1530.dataStatus.contains("实时"))
+
         val result = controller.calculate(
             AnalysisRequest(
                 normalizedCode = "600664",
-                requestedAtEpochMillis = shanghaiMillis(2026, 3, 20, 16, 0),
+                requestedAtEpochMillis = shanghaiMillis(2026, 3, 20, 15, 31),
             ),
         )
 
         check(result is AnalysisResult.Report) { "unexpected result: $result" }
+        check(result.structured?.today == "20260321")
+        check(result.structured?.baselineDate == "20260320")
         check(result.text.contains("异动计算器 · 测试股份 (600664.SH)"))
-        check(result.text.contains("[收盘]"))
+        check(result.text.contains("20260321 [待开盘(03-20收)]"))
         check(!result.text.contains("实时(腾讯)"))
         check(!result.dataStatus.contains("实时"))
-        check(realtime.calls == 1)
+        check(result.intraday == null)
+        check(realtime.calls == 2)
+    }
+
+    @Test
+    fun after1531FallsBackToClosingRealtimeQuoteWhenDailyBarsLag() {
+        val calendar = forecastCalendar()
+        val laggingHistory = object : HistoricalDataSource {
+            private val delegate = FakeHistory(calendar)
+            override val source = MarketDataSource.TENCENT
+            override fun fetch(request: HistoricalRequest): HistoricalSeries {
+                // Simulate daily feed not yet containing 20260320 at 15:31.
+                val full = delegate.fetch(request)
+                val trimmed = full.completedBars.filter { it.normalizedDateYmd < "20260320" }
+                return full.copy(completedBars = trimmed)
+            }
+        }
+        val result = LocalAnalysisController(
+            calendarSource = TradingCalendarSource { calendar },
+            realtimeRepository = FakeRealtime(),
+            historicalDataSource = laggingHistory,
+        ).calculate(
+            AnalysisRequest(
+                normalizedCode = "600664",
+                requestedAtEpochMillis = shanghaiMillis(2026, 3, 20, 15, 31),
+            ),
+        )
+        check(result is AnalysisResult.Report) { "unexpected result: $result" }
+        val structured = requireNotNull(result.structured)
+        check(structured.today == "20260324")
+        check(structured.baselineDate == "20260320")
+        check(structured.preClose == 13.4)
+        check(structured.baselinePreClose == 13.3)
+        check(structured.boardPath?.rows?.first()?.date == "20260324")
+        check(structured.boardPath?.referenceDate == "20260320")
+        check(structured.boardPath?.referencePrice == 13.4)
+    }
+
+    @Test
+    fun after1531UsesRealtimeIndexWhenOnlyTheIndexDailyBarLags() {
+        val calendar = forecastCalendar()
+        val history = object : HistoricalDataSource {
+            private val delegate = FakeHistory(calendar)
+            override val source = MarketDataSource.TENCENT
+            override fun fetch(request: HistoricalRequest): HistoricalSeries {
+                val full = delegate.fetch(request)
+                return if (request.adjustment == PriceAdjustment.NONE) {
+                    full.copy(completedBars = full.completedBars.dropLast(1))
+                } else {
+                    full
+                }
+            }
+        }
+        val request = AnalysisRequest("600664", shanghaiMillis(2026, 3, 20, 15, 31))
+        val result = LocalAnalysisController(
+            calendarSource = TradingCalendarSource { calendar },
+            realtimeRepository = FakeRealtime(),
+            historicalDataSource = history,
+        ).calculate(request)
+
+        check(result is AnalysisResult.Report) { "unexpected result: $result" }
+        val structured = requireNotNull(result.structured)
+        check(structured.today == "20260324")
+        check(structured.baselineDate == "20260320")
+        check(structured.priceNow == history.fetch(
+            HistoricalRequest("600664", PriceAdjustment.QFQ, "20260320", isolateAsOfDateBar = false),
+        ).completedBars.last().close)
+        check(structured.indexNow == 3080.0)
+        check(structured.windowResults.all { it.currentIndex == 3080.0 })
+        check("指数腾讯实时" in result.dataStatus)
+        check("个股腾讯实时" !in result.dataStatus)
     }
 
     private class FakeHistory(private val calendar: TradingCalendar) : HistoricalDataSource {

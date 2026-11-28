@@ -230,26 +230,69 @@ object YidongEngine {
                 "  ⚠️ 日线截至$latestDaily，腾讯/新浪实时均不可用，用最近收盘价"
         }
 
-        val dailyIndexByDate = indexBars.groupBy { it.tradeDate }
+        var effectiveTd = td
+        var effectiveStockBars = stockBars
+        var effectiveIndexBars = indexBars
+        var dailyIndexByDate = indexBars.groupBy { it.tradeDate }
             .mapValues { (_, bars) -> bars.first() }
+        val dailyIndex = dailyIndexByDate[today]?.close
         val indexQuote = input.indexRealtime
-            ?.takeIf { useRealtime && isUsableIndexQuote(it, latestTd) }
+            ?.takeIf { today == latestTd && (useRealtime || dailyIndex == null) && isUsableIndexQuote(it, today) }
         val indexNow: Double
         if (indexQuote != null) {
             indexNow = indexQuote.price
             indexNowSource = "${indexQuote.source}实时"
+        } else if (dailyIndex != null) {
+            indexNow = dailyIndex
         } else {
-            val exact = dailyIndexByDate[today]?.close
-            indexNow = exact ?: indexBars.last().close
+            val lastIndex = indexBars.lastOrNull { it.tradeDate <= today }
+                ?: return failure(tsCode, idxCode, stockName, "❌ 无法获取 $today 或更早的指数基准")
+            indexNow = lastIndex.close
+            indexNowSource = input.recentCloseSourceLabel
             if (useRealtime) {
-                indexNowSource = input.recentCloseSourceLabel
                 mode = "实时(${realtimeStock!!.source},指数用前收)"
-                warningsBeforeHeader += "  ⚠️ 指数实时不可用，指数侧沿用最近收盘"
+            }
+            warningsBeforeHeader += "  ⚠️ 指数实时不可用且缺少${today}日线，沿用${lastIndex.tradeDate}收盘估算"
+        }
+
+        var baselineDate: String? = null
+        var baselinePreClose: Double? = null
+        val requestedTarget = input.targetDate?.takeIf { it > today && today == latestTd }
+        if (requestedTarget != null) {
+            val targetTd = input.calendar.through(requestedTarget)
+            if (targetTd.lastOrNull() == requestedTarget) {
+                if (effectiveStockBars.last().tradeDate < today) {
+                    effectiveStockBars = effectiveStockBars + DailyBar(
+                        tradeDate = today,
+                        close = pNow,
+                        preClose = pPre,
+                        open = realtimeStock?.open,
+                        high = realtimeStock?.high,
+                        low = realtimeStock?.low,
+                    )
+                }
+                // Only a same-session quote can fill a missing closing bar.
+                if (dailyIndex == null && indexQuote != null) {
+                    val closingIndexBar = DailyBar(tradeDate = today, close = indexQuote.price)
+                    effectiveIndexBars = effectiveIndexBars + closingIndexBar
+                    dailyIndexByDate = dailyIndexByDate + (today to closingIndexBar)
+                }
+                val closedDate = today
+                baselineDate = closedDate
+                baselinePreClose = pPre
+                today = requestedTarget
+                effectiveTd = targetTd
+                pPre = pNow
+                mode = if (useRealtime) {
+                    "待开盘(${shortMd(closedDate)}${realtimeStock!!.source}收)"
+                } else {
+                    "待开盘(${shortMd(closedDate)}收)"
+                }
             }
         }
 
         val limitUp = YidongConventions.round2(pPre * (1.0 + limitPct))
-        val tPos = td.indexOfLast { it <= today }
+        val tPos = effectiveTd.indexOfLast { it <= today }
         if (tPos < 0) {
             return failure(tsCode, idxCode, stockName, "❌ 无法定位交易日 $today")
         }
@@ -268,7 +311,7 @@ object YidongEngine {
         }
 
         val stockCloseOnOrBefore = { date: String ->
-            stockBars.lastOrNull { it.tradeDate <= date }?.close
+            effectiveStockBars.lastOrNull { it.tradeDate <= date }?.close
         }
         val indexExact = { date: String -> dailyIndexByDate[date]?.close }
         val windowResults = mutableListOf<WindowResult>()
@@ -283,7 +326,7 @@ object YidongEngine {
 
             var bestToday: TodayCandidate? = null
             for (n in 1..rule.window) {
-                val baseDate = td[tPos - n]
+                val baseDate = effectiveTd[tPos - n]
                 val basePrice = stockCloseOnOrBefore(baseDate) ?: continue
                 val baseIndex = indexExact(baseDate) ?: continue
                 if (basePrice <= 0.0 || baseIndex <= 0.0) continue
@@ -310,7 +353,7 @@ object YidongEngine {
 
             var bestTomorrow: TomorrowCandidate? = null
             for (n in 1..rule.window) {
-                val baseDate = td[tPos - n + 1]
+                val baseDate = effectiveTd[tPos - n + 1]
                 val basePrice = stockCloseOnOrBefore(baseDate) ?: continue
                 val baseIndex = indexExact(baseDate) ?: continue
                 if (basePrice <= 0.0 || baseIndex <= 0.0) continue
@@ -359,12 +402,13 @@ object YidongEngine {
 
         val recentTriggers = calculateRecentTriggers(
             calendar = input.calendar,
-            stockBars = stockBars,
-            indexBars = indexBars,
+            stockBars = effectiveStockBars,
+            indexBars = effectiveIndexBars,
             today = today,
             currentPrice = pNow,
             currentIndex = indexNow,
-            currentIsRealtime = useRealtime,
+            currentIsRealtime = useRealtime && baselineDate == null,
+            evaluateCurrentAsBar = baselineDate == null && (dailyIndex != null || indexQuote != null),
             rules = rules,
         )
 
@@ -385,6 +429,8 @@ object YidongEngine {
             recentTriggers = recentTriggers,
             warningsBeforeHeader = warningsBeforeHeader,
             insufficientRuleWarnings = insufficientRuleWarnings,
+            baselineDate = baselineDate,
+            baselinePreClose = baselinePreClose,
         )
 
         if (windowResults.isEmpty()) {
@@ -406,8 +452,8 @@ object YidongEngine {
 
         val board = calculateBoardPath(
             calendar = input.calendar,
-            stockBars = stockBars,
-            indexBars = indexBars,
+            stockBars = effectiveStockBars,
+            indexBars = effectiveIndexBars,
             today = today,
             currentIndex = indexNow,
             currentPrice = pNow,
@@ -418,10 +464,41 @@ object YidongEngine {
             previousClose = pPre,
         )
 
+        val openNow = when {
+            baselineDate != null -> null
+            useRealtime -> realtimeStock?.open?.takeIf { it.isFinite() && it > 0.0 }
+            else -> latestStockBar.open?.takeIf { it.isFinite() && it > 0.0 }
+        }
+        val highNow = when {
+            baselineDate != null -> null
+            useRealtime -> realtimeStock?.high?.takeIf { it.isFinite() && it > 0.0 }
+            else -> latestStockBar.high?.takeIf { it.isFinite() && it > 0.0 }
+        }
+
+        val dodge = DodgeAnalyzer.analyze(
+            effectiveTd = effectiveTd,
+            tPos = tPos,
+            today = today,
+            baselineDate = baselineDate,
+            stockBars = effectiveStockBars,
+            dailyIndexByDate = dailyIndexByDate,
+            pNow = pNow,
+            pPre = pPre,
+            openNow = openNow,
+            highNow = highNow,
+            indexNow = indexNow,
+            limitPct = limitPct,
+            limitUp = limitUp,
+            rules = rules,
+            windowResults = windowResults,
+            tail = tail,
+        )
+
         return baseResult.copy(
             tailStrategy = tail,
             boardPath = board.path,
             boardPathSkipReason = board.skipReason,
+            dodgeAnalysis = dodge,
         )
     }
 
@@ -439,6 +516,9 @@ object YidongEngine {
      * new "trigger date" every day and the historical warning would never age
      * out.
      */
+    private fun shortMd(ymd: String): String =
+        if (ymd.length == 8) "${ymd.substring(4, 6)}-${ymd.substring(6, 8)}" else ymd
+
     private fun calculateRecentTriggers(
         calendar: TradingCalendar,
         stockBars: List<DailyBar>,
@@ -447,11 +527,14 @@ object YidongEngine {
         currentPrice: Double,
         currentIndex: Double,
         currentIsRealtime: Boolean,
+        evaluateCurrentAsBar: Boolean,
         rules: List<CalculationRule>,
     ): List<RecentTrigger> {
         val dates = calendar.openTradeDates
         val todayPosition = dates.indexOf(today)
         if (todayPosition < 0) return emptyList()
+        val scanEnd = if (evaluateCurrentAsBar) todayPosition else todayPosition - 1
+        if (scanEnd < 0) return emptyList()
 
         val stockExact = stockBars.associateBy { it.tradeDate }
         val stockOnOrBefore = { date: String ->
@@ -467,9 +550,9 @@ object YidongEngine {
             var previousTriggered: Boolean? = null
             var lastEvent: TriggerEventCandidate? = null
 
-            for (position in scanStart..todayPosition) {
+            for (position in scanStart..scanEnd) {
                 val date = dates[position]
-                val isCurrent = position == todayPosition
+                val isCurrent = evaluateCurrentAsBar && position == todayPosition
                 val stockPrice = when {
                     isCurrent -> currentPrice
                     else -> stockExact[date]?.close ?: continue

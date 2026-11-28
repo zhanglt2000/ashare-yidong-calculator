@@ -16,6 +16,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.yidong.calc.R
 import com.yidong.calc.data.IntradaySeries
+import com.yidong.calc.engine.DodgeAnalysis
+import com.yidong.calc.engine.DodgeOutcome
 import com.yidong.calc.engine.PriceDisplay
 import com.yidong.calc.engine.TailStrategy
 import com.yidong.calc.engine.WindowResult
@@ -67,9 +69,10 @@ object StructuredReportView {
 
         val preClose = result.preClose
         if (preClose != null && preClose > 0 && result.windowResults.isNotEmpty()) {
+            val baseLabel = result.baselineDate?.let { "${shortMd(it)}收盘价 " } ?: "昨收 "
             root.addView(
                 TextView(context).apply {
-                    text = "以下临界价下方涨跌幅均相对昨收 ${f2(preClose)}"
+                    text = "以下临界价下方涨跌幅均相对${baseLabel}${f2(preClose)}"
                     setTextColor(AppTheme.current.muted)
                     textSize = 11f
                     setPadding(dp(context, 4), 0, dp(context, 4), dp(context, 10))
@@ -77,9 +80,19 @@ object StructuredReportView {
             )
         }
 
-        result.windowResults.forEach { root.addView(windowCard(context, it, preClose)) }
-        result.tailStrategy?.let { root.addView(tailCard(context, result, it)) }
-        result.boardPath?.let { root.addView(boardCard(context, result)) }
+        val shanghaiToday = LocalDate.now(ZoneId.of("Asia/Shanghai")).format(DateTimeFormatter.BASIC_ISO_DATE)
+        val isFutureSession = result.baselineDate != null && result.today != null && result.today > shanghaiToday
+        val targetLabel = if (isFutureSession) shortMd(result.today!!) else "今日"
+        val nextLabel = if (isFutureSession) {
+            result.boardPath?.rows?.getOrNull(1)?.date?.let { shortMd(it) } ?: "下日"
+        } else {
+            "明日"
+        }
+
+        result.windowResults.forEach { root.addView(windowCard(context, it, preClose, targetLabel, nextLabel)) }
+        result.tailStrategy?.let { root.addView(tailCard(context, result, it, targetLabel, nextLabel)) }
+        result.dodgeAnalysis?.let { root.addView(dodgeCard(context, result, it, targetLabel, nextLabel)) }
+        result.boardPath?.let { root.addView(boardCard(context, result, shanghaiToday, isFutureSession)) }
             ?: result.boardPathSkipReason?.let {
                 root.addView(banner(context, "连板测算跳过: $it", AppTheme.current.warn))
             }
@@ -158,8 +171,26 @@ object StructuredReportView {
         val priceNow = result.priceNow
         val preClose = result.preClose
         if (priceNow != null && preClose != null && preClose > 0) {
-            val changePct = (priceNow / preClose - 1.0) * 100.0
-            val changeColor = if (changePct >= 0) p.danger else p.safe
+            val baseDate = result.baselineDate
+            val basePre = result.baselinePreClose
+            val changePct = if (baseDate != null && basePre != null && basePre > 0) {
+                (priceNow / basePre - 1.0) * 100.0
+            } else {
+                (priceNow / preClose - 1.0) * 100.0
+            }
+            val changeColor = if (baseDate != null && (basePre == null || basePre <= 0)) {
+                p.text
+            } else if (changePct >= 0) {
+                p.danger
+            } else {
+                p.safe
+            }
+            val badgeText = when {
+                baseDate != null && basePre != null && basePre > 0 ->
+                    "${shortMd(baseDate)}收 ${signed2(changePct)}%"
+                baseDate != null -> "昨收基准"
+                else -> "${signed2(changePct)}%"
+            }
 
             val midRow = LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -183,7 +214,7 @@ object StructuredReportView {
             priceCluster.addView(
                 pill(
                     context,
-                    "${signed2(changePct)}%",
+                    badgeText,
                     changeColor,
                     AppTheme.alpha(changeColor, if (p.dark) 0x22 else 0x12),
                 ).apply {
@@ -334,7 +365,13 @@ object StructuredReportView {
 
     // ---------- 窗口偏离卡 ----------
 
-    private fun windowCard(context: Context, window: WindowResult, preClose: Double?): View {
+    private fun windowCard(
+        context: Context,
+        window: WindowResult,
+        preClose: Double?,
+        targetLabel: String,
+        nextLabel: String,
+    ): View {
         val p = AppTheme.current
         val card = card(context)
         val triggered = window.deviation >= window.threshold
@@ -412,14 +449,14 @@ object StructuredReportView {
                 context,
                 semanticMetric(
                     context = context,
-                    tag = "● 今日安全",
+                    tag = "● ${targetLabel}安全",
                     value = f2(window.safe),
                     pct = PriceDisplay.percent(window.safe, preClose),
                     tone = MetricTone.SAFE,
                 ),
                 semanticMetric(
                     context = context,
-                    tag = "▲ 今日触线",
+                    tag = "▲ ${targetLabel}触线",
                     value = f2(window.trigger),
                     pct = PriceDisplay.percent(window.trigger, preClose),
                     tone = MetricTone.TRIGGER,
@@ -431,14 +468,14 @@ object StructuredReportView {
                 context,
                 semanticMetric(
                     context = context,
-                    tag = "● 明日安全",
+                    tag = "● ${nextLabel}安全",
                     value = f2(window.safeTomorrow),
                     pct = PriceDisplay.percent(window.safeTomorrow, preClose),
                     tone = MetricTone.SAFE,
                 ),
                 semanticMetric(
                     context = context,
-                    tag = "▲ 明日触线",
+                    tag = "▲ ${nextLabel}触线",
                     value = f2(window.triggerTomorrow),
                     pct = PriceDisplay.percent(window.triggerTomorrow, preClose),
                     tone = MetricTone.TRIGGER,
@@ -462,7 +499,13 @@ object StructuredReportView {
 
     // ---------- 尾盘策略卡 ----------
 
-    private fun tailCard(context: Context, result: YidongResult, tail: TailStrategy): View {
+    private fun tailCard(
+        context: Context,
+        result: YidongResult,
+        tail: TailStrategy,
+        targetLabel: String,
+        nextLabel: String,
+    ): View {
         val p = AppTheme.current
         val card = card(context)
         val triggered = tail.binding.deviation >= tail.binding.threshold
@@ -489,10 +532,11 @@ object StructuredReportView {
         card.addView(header)
 
         if (triggered) {
+            val closePrefix = if (targetLabel == "今日") "" else targetLabel
             card.addView(
                 banner(
                     context,
-                    "${tail.binding.label}已触发 · 收盘 ≤ ${PriceDisplay.label(tail.safeHighest, result.preClose)} 可解除",
+                    "${tail.binding.label}已触发 · ${closePrefix}收盘 ≤ ${PriceDisplay.label(tail.safeHighest, result.preClose)} 可解除",
                     p.danger,
                     topMargin = 10,
                     bottomMargin = 2,
@@ -502,7 +546,7 @@ object StructuredReportView {
             card.addView(
                 banner(
                     context,
-                    "明日无异动风险 · 涨停(${PriceDisplay.label(tail.nextLimitUp, result.preClose)})也不触发",
+                    "${nextLabel}无异动风险 · 涨停(${PriceDisplay.label(tail.nextLimitUp, result.preClose)})也不触发",
                     p.safe,
                     topMargin = 10,
                     bottomMargin = 2,
@@ -513,9 +557,9 @@ object StructuredReportView {
         card.addView(
             metricRow(
                 context,
-                metric(context, "今日触线", f2(tail.trigger), p.danger, 16f, PriceDisplay.percent(tail.trigger, result.preClose)),
-                metric(context, "今日安全", f2(tail.safeHighest), p.safe, 16f, PriceDisplay.percent(tail.safeHighest, result.preClose)),
-                metric(context, "明日触线", f2(tail.triggerTomorrow), p.accent, 16f, PriceDisplay.percent(tail.triggerTomorrow, result.preClose)),
+                metric(context, "${targetLabel}触线", f2(tail.trigger), p.danger, 16f, PriceDisplay.percent(tail.trigger, result.preClose)),
+                metric(context, "${targetLabel}安全", f2(tail.safeHighest), p.safe, 16f, PriceDisplay.percent(tail.safeHighest, result.preClose)),
+                metric(context, "${nextLabel}触线", f2(tail.triggerTomorrow), p.accent, 16f, PriceDisplay.percent(tail.triggerTomorrow, result.preClose)),
             ),
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(context, 12) },
         )
@@ -552,10 +596,11 @@ object StructuredReportView {
             if (!triggered && priceNow != null && priceNow > 0) {
                 val spaceSafe = (tail.safeTomorrow - priceNow) / priceNow * 100.0
                 val spaceTrigger = (tail.triggerTomorrow - priceNow) / priceNow * 100.0
+                val priceRole = if (result.baselineDate != null) "基准" else "当前"
                 card.addView(divider(context, top = 12, bottom = 8))
                 card.addView(
                     TextView(context).apply {
-                        text = "当前 ${f2(priceNow)} → 明日安全空间 ${signed2(spaceSafe)}% · 触线空间 ${signed2(spaceTrigger)}%"
+                        text = "$priceRole ${f2(priceNow)} → ${nextLabel}安全空间 ${signed2(spaceSafe)}% · 触线空间 ${signed2(spaceTrigger)}%"
                         setTextColor(p.muted)
                         textSize = 11f
                         typeface = tabularRegular
@@ -569,7 +614,12 @@ object StructuredReportView {
 
     // ---------- 连板测算卡 ----------
 
-    private fun boardCard(context: Context, result: YidongResult): View {
+    private fun boardCard(
+        context: Context,
+        result: YidongResult,
+        shanghaiToday: String,
+        isFutureSession: Boolean,
+    ): View {
         val p = AppTheme.current
         val card = card(context)
 
@@ -594,7 +644,10 @@ object StructuredReportView {
         }
         card.addView(header)
 
-        val bullets = boardSummary(result)
+        val targetToday = result.today ?: shanghaiToday
+        val dayLabel = if (isFutureSession) shortMd(targetToday) else "今日"
+        val startOverride = if (isFutureSession) "从${shortMd(targetToday)}起" else null
+        val bullets = boardSummary(result, today = targetToday, dayLabel = dayLabel, startLabel = startOverride)
         val firstLine = bullets.firstOrNull().orEmpty()
         val secondLine = bullets.getOrNull(1).orEmpty()
 
@@ -625,9 +678,12 @@ object StructuredReportView {
 
         val board = result.boardPath
         if (board != null && board.longestCount > 0 && board.rows.isNotEmpty()) {
-            val shanghaiToday = LocalDate.now(ZoneId.of("Asia/Shanghai")).format(DateTimeFormatter.BASIC_ISO_DATE)
-            val waitDays = board.rows.take(board.longestStartIndex).count { it.date >= shanghaiToday }
-            val startTag = if (board.rows.first().date == shanghaiToday) "含今日" else "下个交易日起"
+            val waitDays = board.rows.take(board.longestStartIndex).count { it.date >= targetToday }
+            val startTag = when {
+                isFutureSession -> "${shortMd(targetToday)}起"
+                board.rows.first().date == targetToday -> "含今日"
+                else -> "下个交易日起"
+            }
             card.addView(
                 metricRow(
                     context,
@@ -646,6 +702,321 @@ object StructuredReportView {
                     textSize = 12f
                     setLineSpacing(0f, 1.35f)
                     setPadding(0, dp(context, 10), 0, 0)
+                },
+            )
+        }
+        return card
+    }
+
+    // ---------- 绕异动实时判断卡 ----------
+
+    private fun dodgeCard(
+        context: Context,
+        result: YidongResult,
+        dodge: DodgeAnalysis,
+        targetLabel: String,
+        nextLabel: String,
+    ): View {
+        val p = AppTheme.current
+        val card = card(context)
+
+        val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(
+            TextView(context).apply {
+                text = if (dodge.isPreviewSession) "${targetLabel}绕异动预判" else "绕异动实时判断"
+                setTextColor(p.text)
+                textSize = 14.5f
+                typeface = Typeface.DEFAULT_BOLD
+            },
+            LinearLayout.LayoutParams(0, -2, 1f),
+        )
+        val badgeColor = when (dodge.outcome) {
+            DodgeOutcome.TRIGGERED_ANOMALY -> p.danger
+            DodgeOutcome.FIRST_QUALIFIED, DodgeOutcome.CONTINUE_QUALIFIED -> p.safe
+            DodgeOutcome.FIRST_IMPOSSIBLE, DodgeOutcome.CONTINUE_WATCH -> p.warn
+            else -> p.accent
+        }
+        header.addView(
+            pill(
+                context,
+                dodge.badgeText,
+                badgeColor,
+                AppTheme.alpha(badgeColor, if (p.dark) 0x26 else 0x16),
+            ),
+        )
+        card.addView(header)
+
+        dodge.baselineRecap?.let { recap ->
+            val recapColor = when {
+                recap.triggered -> p.danger
+                recap.qualifiesFirst || recap.qualifiesContinue -> p.safe
+                else -> p.warn
+            }
+            card.addView(
+                banner(
+                    context,
+                    recap.summary,
+                    recapColor,
+                    topMargin = 10,
+                    bottomMargin = 0,
+                ),
+            )
+        }
+
+        val verdictIcon = when (dodge.outcome) {
+            DodgeOutcome.TRIGGERED_ANOMALY -> "▲"
+            DodgeOutcome.FIRST_QUALIFIED -> "●"
+            else -> "◆"
+        }
+        card.addView(
+            TextView(context).apply {
+                text = "$verdictIcon  ${dodge.verdictText}"
+                setTextColor(badgeColor)
+                textSize = 12.5f
+                typeface = tabularMedium
+                fontFeatureSettings = "tnum"
+                setLineSpacing(0f, 1.35f)
+                setPadding(dp(context, 13), dp(context, 10), dp(context, 13), dp(context, 10))
+                background = GradientDrawable().apply {
+                    setColor(AppTheme.alpha(badgeColor, if (p.dark) 0x1D else 0x10))
+                    cornerRadius = dp(context, 14).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(context, 10) }
+            },
+        )
+
+        val bandText: String
+        val bandSub: String
+        val bandTone: MetricTone
+        if (!dodge.prevWall) {
+            bandText = "不可首次转入"
+            bandSub = "上一交易日未压10日线"
+            bandTone = MetricTone.TRIGGER
+        } else if (dodge.hasReachableFirstBand) {
+            val lo = dodge.requiredFloor
+            val hi = dodge.dodgeCeil
+            bandText = if (kotlin.math.abs(lo - hi) < 0.005) f2(hi) else "${f2(lo)}~${f2(hi)}"
+            bandSub = if (!dodge.isPreviewSession && dodge.requiredFloor > dodge.firstDeviationFloor + 0.005) {
+                "10日≥${f0(dodge.dev10MinFirst)}%带 ${f2(dodge.firstDeviationFloor)}~${f2(hi)}"
+            } else {
+                "${PriceDisplay.percent(lo, result.preClose)} ~ ${PriceDisplay.percent(hi, result.preClose)}"
+            }
+            bandTone = MetricTone.SAFE
+        } else if (dodge.hasValidFirstBand) {
+            bandText = "${f2(dodge.firstDeviationFloor)}~${f2(dodge.dodgeCeil)}"
+            bandSub = "其他条件受阻"
+            bandTone = MetricTone.TRIGGER
+        } else {
+            bandText = "无有效区间"
+            bandSub = dodge.blockerReason ?: "条件受阻"
+            bandTone = MetricTone.TRIGGER
+        }
+
+        val triggerTag = if (dodge.tightRuleLabel.startsWith("10日")) "▲ 10日触线 / 挂单" else "▲ 最严触线 / 挂单"
+        card.addView(
+            metricRow(
+                context,
+                semanticMetric(
+                    context = context,
+                    tag = "● 首次合格收盘带 (≥${f0(dodge.dev10MinFirst)}%)",
+                    value = bandText,
+                    pct = bandSub,
+                    tone = bandTone,
+                ),
+                semanticMetric(
+                    context = context,
+                    tag = triggerTag,
+                    value = f2(dodge.tightTrigger),
+                    pct = "挂 ${f2(dodge.tightHang)} · ${PriceDisplay.percent(dodge.tightTrigger, result.preClose)}",
+                    tone = MetricTone.TRIGGER,
+                ),
+            ),
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(context, 10) },
+        )
+
+        val ma5Value = when {
+            dodge.isPreviewSession -> dodge.ma5Floor?.let(::f2) ?: "数据不足"
+            dodge.ma5Current != null -> f2(dodge.ma5Current)
+            else -> "数据不足"
+        }
+        val ma5Sub = when {
+            dodge.isPreviewSession -> dodge.ma5Floor?.let { "不破底线 ${PriceDisplay.percent(it, result.preClose)}" } ?: "不足5日"
+            dodge.aboveMa5 == true -> "站上 · 底线 ${dodge.ma5Floor?.let(::f2) ?: "—"}"
+            dodge.aboveMa5 == false -> "已破 · 底线 ${dodge.ma5Floor?.let(::f2) ?: "—"}"
+            else -> "不足5日"
+        }
+        val ma5Color = when (dodge.aboveMa5) {
+            true -> p.safe
+            false -> p.danger
+            null -> p.text
+        }
+        card.addView(
+            metricRow(
+                context,
+                metric(
+                    context = context,
+                    label = "续持底线 (偏离≥${f0(dodge.dev10MinContinue)}%)",
+                    value = f2(dodge.continueDeviationFloor),
+                    valueColor = p.accent,
+                    valueSize = 15.5f,
+                    pct = "${PriceDisplay.percent(dodge.continueDeviationFloor, result.preClose)} · 当前 ${f1(dodge.currentDev10)}%",
+                ),
+                metric(
+                    context = context,
+                    label = if (dodge.isPreviewSession) "MA5 守线底线" else "MA5 实时守线",
+                    value = ma5Value,
+                    valueColor = ma5Color,
+                    valueSize = 15.5f,
+                    pct = ma5Sub,
+                ),
+            ),
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(context, 8) },
+        )
+
+        card.addView(divider(context, top = 12, bottom = 8))
+        card.addView(
+            TextView(context).apply {
+                text = "四项盘面条件核对"
+                setTextColor(p.muted)
+                textSize = 11f
+                setPadding(0, 0, 0, dp(context, 6))
+            },
+        )
+        dodge.conditions.forEachIndexed { index, cond ->
+            val icon = when (cond.passed) {
+                true -> "✓"
+                false -> "✕"
+                null -> "•"
+            }
+            val iconColor = when (cond.passed) {
+                true -> p.safe
+                false -> p.danger
+                null -> p.accent
+            }
+            val rowBox = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(context, 11), dp(context, 8), dp(context, 11), dp(context, 8))
+                background = GradientDrawable().apply {
+                    setColor(AppTheme.blend(p.surface, p.raised, 0.78f))
+                    cornerRadius = dp(context, 12).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    if (index < dodge.conditions.lastIndex) bottomMargin = dp(context, 6)
+                }
+            }
+            val titleLine = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+            titleLine.addView(
+                TextView(context).apply {
+                    text = icon
+                    setTextColor(iconColor)
+                    textSize = 12.5f
+                    typeface = tabularBold
+                    setPadding(0, 0, dp(context, 6), 0)
+                },
+            )
+            titleLine.addView(
+                TextView(context).apply {
+                    text = cond.title
+                    setTextColor(p.text)
+                    textSize = 12f
+                    typeface = tabularMedium
+                    fontFeatureSettings = "tnum"
+                },
+                LinearLayout.LayoutParams(0, -2, 1f),
+            )
+            rowBox.addView(titleLine)
+            rowBox.addView(
+                TextView(context).apply {
+                    text = "要求：${cond.requirement}"
+                    setTextColor(p.muted)
+                    textSize = 11f
+                    fontFeatureSettings = "tnum"
+                    setPadding(dp(context, 16), dp(context, 2), 0, 0)
+                },
+            )
+            rowBox.addView(
+                TextView(context).apply {
+                    text = "当前：${cond.actual}"
+                    setTextColor(if (cond.passed == false) p.danger else if (cond.passed == true) p.safe else p.secondary)
+                    textSize = 11.5f
+                    fontFeatureSettings = "tnum"
+                    setPadding(dp(context, 16), dp(context, 2), 0, 0)
+                },
+            )
+            card.addView(rowBox)
+        }
+
+        card.addView(divider(context, top = 12, bottom = 8))
+        card.addView(
+            TextView(context).apply {
+                text = "${targetLabel}三种收盘结局"
+                setTextColor(p.muted)
+                textSize = 11f
+                setPadding(0, 0, 0, dp(context, 6))
+            },
+        )
+        val outcomeOne = when {
+            !dodge.prevWall ->
+                "若已在绕异动持仓，偏离 ≥ ${f0(dodge.dev10MinContinue)}%、守 MA5、收阳、未封板且未触线，才可按开窗日规则续持。"
+            dodge.hasReachableFirstBand -> {
+                val lo = dodge.requiredFloor
+                val hi = dodge.dodgeCeil
+                val range = if (kotlin.math.abs(lo - hi) < 0.005) f2(hi) else "${f2(lo)}~${f2(hi)}"
+                "收在 $range 且上影 ≤ ${f3Trim(dodge.maxShadowYuan)} 元、实体 ≥ +3%、守 MA5 → 转绕异动续持（豁免断板卖；后续压顶日按偏离 ≥ ${f0(dodge.dev10MinContinue)}% 守 MA5 判，开窗封板恢复断板卖）。"
+            }
+            dodge.continueDeviationFloor <= dodge.dodgeCeil ->
+                "首次绕异动未成带；若已在绕异动持仓，偏离 ≥ ${f0(dodge.dev10MinContinue)}%、守 MA5、未封板且未触线，可续持。"
+            else -> "无首次绕异动带（${dodge.blockerReason ?: "条件受阻"}）。"
+        }
+        val outcomeTwo = "收盘 ≥ ${f2(dodge.tightTrigger)}（含涨停 ${f2(dodge.limitUp)}）→ 触发 ${dodge.tightRuleLabel}，尾盘按触线 −0.02 挂 ${f2(dodge.tightHang)} 卖出（不属于绕异动）。"
+        val outcomeThree = "其余情形（未入带、冲高回落上影超限或破 MA5）→ 不合格，走原纪律（如涨停后断板 / 破 MA5 尾盘清仓）。"
+
+        listOf(
+            Triple(if (dodge.prevWall) "结局一 · 转/续绕异动" else "结局一 · 仅看续持", outcomeOne, p.safe),
+            Triple("结局二 · 触发严重异动", outcomeTwo, p.danger),
+            Triple("结局三 · 其余走原纪律", outcomeThree, p.secondary),
+        ).forEachIndexed { idx, (label, desc, titleColor) ->
+            card.addView(
+                TextView(context).apply {
+                    val full = "$label：$desc"
+                    text = SpannableString(full).apply {
+                        setSpan(StyleSpan(Typeface.BOLD), 0, label.length + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        setSpan(ForegroundColorSpan(titleColor), 0, label.length + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    setTextColor(p.secondary)
+                    textSize = 11.5f
+                    fontFeatureSettings = "tnum"
+                    setLineSpacing(0f, 1.35f)
+                    setPadding(0, 0, 0, if (idx < 2) dp(context, 5) else 0)
+                },
+            )
+        }
+
+        val priceRef = result.priceNow
+        if (priceRef != null && priceRef > 0) {
+            card.addView(divider(context, top = 10, bottom = 8))
+            val previewText = if (dodge.isPreviewSession) {
+                "若${targetLabel}横盘收 ${f2(priceRef)}，${nextLabel}涨停(${f2(dodge.nextLimitUp)}) " +
+                    if (dodge.tomorrowWall) {
+                        "仍触 10日线(${f2(dodge.tenDayTriggerTomorrow)})"
+                    } else {
+                        "不触 10日线(${f2(dodge.tenDayTriggerTomorrow)})"
+                    }
+            } else {
+                "${nextLabel}预告：按现价 ${f2(priceRef)} 与当前指数，${nextLabel}涨停(${f2(dodge.nextLimitUp)}) " +
+                    if (dodge.tomorrowWall) {
+                        "仍将触 10日线(${f2(dodge.tenDayTriggerTomorrow)})，继续压顶（续持底线 ${f0(dodge.dev10MinContinue)}%）"
+                    } else {
+                        "不触 10日线(${f2(dodge.tenDayTriggerTomorrow)})，10日异动开窗（若在绕异动则封板留、未封板尾盘卖）"
+                    }
+            }
+            card.addView(
+                TextView(context).apply {
+                    text = previewText
+                    setTextColor(p.muted)
+                    textSize = 11f
+                    fontFeatureSettings = "tnum"
+                    setLineSpacing(0f, 1.32f)
                 },
             )
         }
@@ -975,11 +1346,18 @@ object StructuredReportView {
     private fun prettyDate(ymd: String): String =
         if (ymd.length == 8) "${ymd.substring(0, 4)}-${ymd.substring(4, 6)}-${ymd.substring(6, 8)}" else ymd
 
+    private fun shortMd(ymd: String): String =
+        if (ymd.length == 8) "${ymd.substring(4, 6)}-${ymd.substring(6, 8)}" else ymd
+
     private fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).toInt()
 
     private fun f0(value: Double): String = String.format(Locale.US, "%.0f", value)
     private fun f1(value: Double): String = String.format(Locale.US, "%.1f", value)
     private fun f2(value: Double): String = String.format(Locale.US, "%.2f", value)
+    private fun f3Trim(value: Double): String {
+        val raw = String.format(Locale.US, "%.3f", value)
+        return if (raw.endsWith("0")) raw.dropLast(1) else raw
+    }
     private fun signed2(value: Double): String = String.format(Locale.US, "%+.2f", value)
 }

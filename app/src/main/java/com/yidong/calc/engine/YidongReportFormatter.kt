@@ -7,7 +7,11 @@ object YidongReportFormatter {
     private const val EQUALS = "======================================================="
     private const val RULE_LINE = "───────────────────────────────────────────────────────"
 
-    fun format(result: YidongResult, includePricePercent: Boolean = false): String {
+    fun format(
+        result: YidongResult,
+        includePricePercent: Boolean = false,
+        includeDodgeGuidance: Boolean = false,
+    ): String {
         result.error?.let { return "$it\n" }
         val today = result.today ?: return "❌ 无有效结果\n"
         val mode = result.mode ?: "收盘"
@@ -32,7 +36,16 @@ object YidongReportFormatter {
         line("  异动计算器 · ${result.stockName} (${result.stockCode})")
         line("  基准指数: ${result.indexCode} | ±${f0(result.limitPct * 100.0)}%板")
         line(EQUALS)
-        line("  $today [$mode] | 价格: ${f2(priceNow)} | 涨停: ${f2(limitUp)}")
+        val priceLabel = if (result.baselineDate != null) {
+            val prevNote = result.baselinePreClose?.takeIf { it > 0.0 }?.let { basePre ->
+                val chg = (priceNow / basePre - 1.0) * 100.0
+                " (${result.baselineDate}收 ${signed2(chg)}%)"
+            }.orEmpty()
+            "昨收基准: ${f2(priceNow)}$prevNote"
+        } else {
+            "价格: ${f2(priceNow)}"
+        }
+        line("  $today [$mode] | $priceLabel | 涨停: ${f2(limitUp)}")
 
         if (includePricePercent) line("  价格旁 pct 均较昨收 ${f2(preClose)}；次日涨幅/空间另以现价为假设基准")
 
@@ -202,6 +215,73 @@ object YidongReportFormatter {
         }
         line(EQUALS)
 
+        if (includeDodgeGuidance) {
+            result.dodgeAnalysis?.let { dodge ->
+                line()
+                line(EQUALS)
+                val title = if (dodge.isPreviewSession) "🔄 绕异动预判 (${dodge.evalDate})" else "🔄 绕异动实时判断 (${dodge.evalDate})"
+                line("  $title  [${dodge.badgeText}]")
+                line(EQUALS)
+                dodge.baselineRecap?.let { line("  ${it.summary}") }
+                line("  结论: ${dodge.verdictText}")
+                when {
+                    !dodge.prevWall -> line("  首次转入: ${dodge.blockerReason}")
+                    dodge.hasReachableFirstBand -> line(
+                        "  首次合格带(≥${f0(dodge.dev10MinFirst)}%): ${price(dodge.requiredFloor)} ~ ${price(dodge.dodgeCeil)}" +
+                            if (!dodge.isPreviewSession && dodge.requiredFloor > dodge.firstDeviationFloor + 0.005) {
+                                " (纯10日偏离带 ${f2(dodge.firstDeviationFloor)}~${f2(dodge.dodgeCeil)})"
+                            } else "",
+                    )
+                    dodge.hasValidFirstBand ->
+                        line("  纯10日偏离带: ${f2(dodge.firstDeviationFloor)} ~ ${f2(dodge.dodgeCeil)}（其他条件受阻）")
+                    else -> line("  首次合格带: 无有效区间（${dodge.blockerReason ?: "条件受阻"}）")
+                }
+                line("  续持底线(≥${f0(dodge.dev10MinContinue)}%): ${price(dodge.continueDeviationFloor)} | 10日触线: ${price(dodge.tenDayTrigger)} | 挂单: ${price(dodge.tightHang)}")
+                dodge.ma5Floor?.let { floor ->
+                    val maNowNote = dodge.ma5Current?.let { "当前MA5 ${f2(it)} / " }.orEmpty()
+                    line("  MA5防守: ${maNowNote}不破底线 ${price(floor)}")
+                }
+                line()
+                line("  四项条件:")
+                dodge.conditions.forEach { cond ->
+                    val mark = when (cond.passed) {
+                        true -> "✅"
+                        false -> "❌"
+                        null -> "•"
+                    }
+                    line("   $mark ${cond.title}: 要求 ${cond.requirement} | 当前 ${cond.actual}")
+                }
+                line()
+                line("  三种结局:")
+                when {
+                    !dodge.prevWall -> line(
+                        "   1. 若已在绕异动持仓，偏离≥${f0(dodge.dev10MinContinue)}%、守MA5、收阳、未封板且未触线，才可按开窗日规则续持",
+                    )
+                    dodge.hasReachableFirstBand -> line(
+                        "   1. 收在 ${f2(dodge.requiredFloor)}~${f2(dodge.dodgeCeil)} 且上影≤${f3Trim(dodge.maxShadowYuan)}元、实体≥+3%、守MA5 → 转绕异动续持",
+                    )
+                    dodge.continueDeviationFloor <= dodge.dodgeCeil -> line(
+                        "   1. 首次绕异动未成带；若已在绕异动持仓，偏离≥${f0(dodge.dev10MinContinue)}%、守MA5、未封板且未触线，可续持",
+                    )
+                    else -> line("   1. 首次绕异动未成带（${dodge.blockerReason ?: "条件受阻"}）")
+                }
+                line("   2. 收盘 ≥ ${f2(dodge.tightTrigger)}(含涨停 ${f2(dodge.limitUp)}) → 触发${dodge.tightRuleLabel}，尾盘挂 ${f2(dodge.tightHang)} 卖出")
+                line("   3. 其余情形 → 不合格，走原纪律（断板/破MA5尾盘清仓）")
+                line(
+                    if (dodge.isPreviewSession) {
+                        "  后日推演: 若横盘收 ${f2(priceNow)}，再下一日涨停 ${f2(dodge.nextLimitUp)} " +
+                            if (dodge.tomorrowWall) "仍触10日线(${f2(dodge.tenDayTriggerTomorrow)})"
+                            else "不触10日线(${f2(dodge.tenDayTriggerTomorrow)})"
+                    } else {
+                        "  明日预告: 涨停 ${f2(dodge.nextLimitUp)} " +
+                            if (dodge.tomorrowWall) "仍触10日线(${f2(dodge.tenDayTriggerTomorrow)})·继续压顶"
+                            else "不触10日线(${f2(dodge.tenDayTriggerTomorrow)})·10日开窗"
+                    },
+                )
+                line(EQUALS)
+            }
+        }
+
         result.boardPath?.let { board ->
             line()
             line(EQUALS)
@@ -273,6 +353,11 @@ object YidongReportFormatter {
 
     private fun f2(value: Double): String =
         String.format(Locale.US, "%.2f", YidongConventions.pythonRound(value, 2))
+
+    private fun f3Trim(value: Double): String {
+        val raw = String.format(Locale.US, "%.3f", value)
+        return if (raw.endsWith("0")) raw.dropLast(1) else raw
+    }
 
     private fun f4(value: Double): String =
         String.format(Locale.US, "%.4f", YidongConventions.pythonRound(value, 4))

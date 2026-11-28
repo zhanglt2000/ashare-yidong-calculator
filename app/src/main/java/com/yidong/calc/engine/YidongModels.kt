@@ -23,6 +23,9 @@ data class RealtimeQuote(
     val preClose: Double,
     val source: String = "实时",
     val fetchedAt: String? = null,
+    val open: Double? = null,
+    val high: Double? = null,
+    val low: Double? = null,
 )
 
 /** A same-day index quote.  Indices do not need a previous close here. */
@@ -77,6 +80,8 @@ data class YidongInput(
     val boardHorizon: Int = 20,
     /** First simulated session; null retains the reference engine's next-session convention. */
     val boardStartDate: String? = null,
+    /** Optional target trading session to evaluate (e.g. next session after 15:31); null evaluates [asOfDate]. */
+    val targetDate: String? = null,
 )
 
 data class CalculationRule(
@@ -170,6 +175,88 @@ data class BoardPathResult(
     val referencePrice: Double? = null,
 )
 
+enum class DodgeOutcome {
+    TRIGGERED_ANOMALY,
+    SEALED_LIMIT_UP,
+    FIRST_QUALIFIED,
+    FIRST_NEED_RALLY,
+    FIRST_IMPOSSIBLE,
+    CONTINUE_QUALIFIED,
+    CONTINUE_WATCH,
+    PRE_OPEN_WATCH,
+    TOMORROW_PREVIEW,
+}
+
+data class DodgeConditionItem(
+    val title: String,
+    val requirement: String,
+    val actual: String,
+    val passed: Boolean?,
+)
+
+data class DodgeRecap(
+    val date: String,
+    val close: Double,
+    val dev10: Double,
+    val triggered: Boolean,
+    val sealed: Boolean,
+    val prevWall: Boolean,
+    val aboveMa5: Boolean?,
+    val upperShadowPct: Double?,
+    val bodyPct: Double?,
+    val qualifiesFirst: Boolean,
+    val qualifiesContinue: Boolean,
+    val summary: String,
+)
+
+data class DodgeAnalysis(
+    val evalDate: String,
+    val isPreviewSession: Boolean,
+    val prevWall: Boolean,
+    val todayRealtimeWall: Boolean,
+    val tomorrowWall: Boolean,
+    val outcome: DodgeOutcome,
+    val badgeText: String,
+    val verdictText: String,
+    val dev10MinFirst: Double,
+    val dev10MinContinue: Double,
+    val currentDev10: Double,
+    val dev10AtHigh: Double?,
+    val firstDeviationFloor: Double,
+    val continueDeviationFloor: Double,
+    val tightTrigger: Double,
+    val tightSafe: Double,
+    val tightHang: Double,
+    val tightRuleLabel: String,
+    val tenDayTrigger: Double,
+    val tenDaySafe: Double,
+    val tenDayTriggerTomorrow: Double,
+    val tenDaySafeTomorrow: Double,
+    val limitUp: Double,
+    val nextLimitUp: Double,
+    val dodgeCeil: Double,
+    val requiredFloor: Double,
+    val hasValidFirstBand: Boolean,
+    val hasReachableFirstBand: Boolean,
+    val blockerReason: String?,
+    val ma5Current: Double?,
+    val ma5Floor: Double?,
+    val aboveMa5: Boolean?,
+    val openPrice: Double?,
+    val highPrice: Double?,
+    val maxShadowYuan: Double,
+    val minBodyYuan: Double,
+    val currentShadowYuan: Double?,
+    val currentShadowPct: Double?,
+    val currentBodyYuan: Double?,
+    val currentBodyPct: Double?,
+    val bodyMinClose: Double?,
+    val shadowMinClose: Double?,
+    val needNewHigh: Boolean,
+    val conditions: List<DodgeConditionItem>,
+    val baselineRecap: DodgeRecap? = null,
+)
+
 /**
  * A complete calculation result.  An error is represented as data so a UI
  * can show a friendly report without catching a network/data-layer exception.
@@ -195,4 +282,7 @@ data class YidongResult(
     val insufficientRuleWarnings: List<String> = emptyList(),
     val boardPathSkipReason: String? = null,
     val error: String? = null,
+    val baselineDate: String? = null,
+    val baselinePreClose: Double? = null,
+    val dodgeAnalysis: DodgeAnalysis? = null,
 )

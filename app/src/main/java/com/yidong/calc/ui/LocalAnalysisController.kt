@@ -7,6 +7,7 @@ import com.yidong.calc.data.HistoricalRequest
 import com.yidong.calc.data.HistoricalSeries
 import com.yidong.calc.data.JavaNetHttpTransport
 import com.yidong.calc.data.MarketDataException
+import com.yidong.calc.data.MarketDataSource
 import com.yidong.calc.data.MarketSymbols
 import com.yidong.calc.data.PriceAdjustment
 import com.yidong.calc.data.RealtimeQuoteRepository
@@ -52,6 +53,7 @@ data class MarketEvaluationDate(
     val asOfDateYmd: String,
     val isolateAsOfDateBar: Boolean,
     val allowRealtime: Boolean,
+    val targetDateYmd: String = asOfDateYmd,
 )
 
 /** Shanghai-market date policy; deliberately independent from the phone's configured timezone. */
@@ -60,6 +62,7 @@ object MarketSessionPolicy {
     private val ymd = DateTimeFormatter.BASIC_ISO_DATE
     private val realtimeStart = LocalTime.of(9, 15)
     private val dailyCloseReady = LocalTime.of(15, 30)
+    private val nextSessionStart = LocalTime.of(15, 31)
 
     /** Forecast dates change at the market close, independently of daily-feed readiness. */
     fun boardStartDate(
@@ -84,23 +87,31 @@ object MarketSessionPolicy {
         calendar.requireCoveredThrough(currentDate)
 
         val isOpenToday = calendar.isOpen(currentDate)
-        if (isOpenToday && now.toLocalTime() < realtimeStart) {
+        val currentTime = now.toLocalTime()
+        if (isOpenToday && currentTime < realtimeStart) {
             val previous = calendar.openDates.lastOrNull { it < currentDate }
                 ?: throw CalendarCoverageException("交易日历缺少 $currentDate 之前的交易日")
             return MarketEvaluationDate(
                 asOfDateYmd = previous,
                 isolateAsOfDateBar = false,
                 allowRealtime = false,
+                targetDateYmd = currentDate,
             )
         }
 
         val asOfDate = calendar.openDates.lastOrNull { it <= currentDate }
             ?: throw CalendarCoverageException("交易日历无法定位 $currentDate 的最近交易日")
-        val isolate = isOpenToday && now.toLocalTime() < dailyCloseReady
+        val isolate = isOpenToday && currentTime < dailyCloseReady
+        val targetDate = if (!isOpenToday || currentTime >= nextSessionStart) {
+            calendar.openDates.firstOrNull { it > currentDate } ?: asOfDate
+        } else {
+            asOfDate
+        }
         return MarketEvaluationDate(
             asOfDateYmd = asOfDate,
             isolateAsOfDateBar = isolate,
             allowRealtime = isOpenToday,
+            targetDateYmd = targetDate,
         )
     }
 }
@@ -217,11 +228,9 @@ class LocalAnalysisController(
         // report can display the stock name. Its prices are only allowed into
         // the engine when the market-session policy actually needs realtime.
         val quoteSnapshot = fetchRealtimeOrNull(stockCode, indexCode)
-        val realtimeForCalculation = if (needsRealtime && evaluation.allowRealtime) {
-            quoteSnapshot
-        } else {
-            null
-        }
+        val realtimeForCalculation = quoteSnapshot?.takeIf { needsRealtime && evaluation.allowRealtime }
+        val stockQuote = realtimeForCalculation?.stock?.takeIf { stockDailyLags }
+        val indexQuote = realtimeForCalculation?.index
 
         val engineResult = YidongEngine.calculate(
             YidongInput(
@@ -232,16 +241,19 @@ class LocalAnalysisController(
                 indexBars = indexHistory.toEngineBars(),
                 indexCode = indexCode,
                 stockName = quoteSnapshot?.stock?.name,
-                stockRealtime = realtimeForCalculation?.stock?.let {
+                stockRealtime = stockQuote?.let {
                     EngineRealtimeQuote(
                         tradeDate = evaluation.asOfDateYmd,
                         price = it.price,
                         preClose = requireNotNull(it.preClose) { "个股实时行情缺少昨收" },
                         source = it.source.displayName,
                         fetchedAt = it.fetchedAtMillis.toString(),
+                        open = it.open,
+                        high = it.high,
+                        low = it.low,
                     )
                 },
-                indexRealtime = realtimeForCalculation?.index?.let {
+                indexRealtime = indexQuote?.let {
                     EngineIndexRealtimeQuote(
                         tradeDate = evaluation.asOfDateYmd,
                         price = it.price,
@@ -252,6 +264,7 @@ class LocalAnalysisController(
                 dailySourceLabel = "${indexHistory.source.displayName}日线",
                 recentCloseSourceLabel = "${indexHistory.source.displayName}最近收盘",
                 boardStartDate = MarketSessionPolicy.boardStartDate(calendar, request.requestedAtEpochMillis),
+                targetDate = evaluation.targetDateYmd,
             ),
         )
         engineResult.error?.let { return AnalysisResult.Failure(it) }
@@ -263,9 +276,20 @@ class LocalAnalysisController(
         )
 
         return AnalysisResult.Report(
-            text = YidongReportFormatter.format(engineResult, includePricePercent = true),
+            text = YidongReportFormatter.format(
+                engineResult,
+                includePricePercent = true,
+                includeDodgeGuidance = true,
+            ),
             generatedAtEpochMillis = System.currentTimeMillis(),
-            dataStatus = dataStatus(stockHistory, indexHistory, realtimeForCalculation, needsRealtime),
+            dataStatus = dataStatus(
+                stockHistory = stockHistory,
+                indexHistory = indexHistory,
+                stockQuoteSource = stockQuote?.source,
+                indexQuoteSource = indexQuote?.source,
+                needsRealtime = needsRealtime,
+                targetToday = engineResult.today.takeIf { engineResult.baselineDate != null },
+            ),
             structured = engineResult,
             intraday = intraday,
         )
@@ -311,19 +335,23 @@ class LocalAnalysisController(
     private fun dataStatus(
         stockHistory: HistoricalSeries,
         indexHistory: HistoricalSeries,
-        realtime: RealtimeSnapshot?,
+        stockQuoteSource: MarketDataSource?,
+        indexQuoteSource: MarketDataSource?,
         needsRealtime: Boolean,
+        targetToday: String? = null,
     ): String {
         val parts = linkedSetOf(
             "本地引擎",
             "个股${stockHistory.source.displayName}日线",
             "指数${indexHistory.source.displayName}日线",
         )
-        if (realtime != null) {
-            parts += "个股${realtime.stockSource.displayName}实时"
-            realtime.indexSource?.let { parts += "指数${it.displayName}实时" }
-        } else if (needsRealtime) {
+        stockQuoteSource?.let { parts += "个股${it.displayName}实时" }
+        indexQuoteSource?.let { parts += "指数${it.displayName}实时" }
+        if (needsRealtime && stockQuoteSource == null && indexQuoteSource == null) {
             parts += "实时不可用·已降级"
+        }
+        if (targetToday != null) {
+            parts += "测算日$targetToday"
         }
         return parts.joinToString(" · ")
     }

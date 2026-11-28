@@ -27,7 +27,7 @@ Get-FileHash .\yidong-calculator-*.apk -Algorithm SHA256
 
 - **完全本地计算**：纯 Kotlin 引擎，不依赖任何云端函数 / 服务器，APK 内不含任何 token 或密钥
 - **双行情源自动降级**：实时行情腾讯优先、新浪兜底；历史日线腾讯双入口（`newfqkline` / `fqkline`）互为备份
-- **盘中/收盘智能取数**：交易日前 09:15 用上一交易日；09:15–15:30 优先实时；收盘后优先完整日线，未更新时可用实时收盘回退
+- **盘中/收盘智能取数**：09:15–15:30 评估当日（优先实时，收盘后优先完整日线）；15:31 起及盘前/休市日自动切至下一交易日（以最近收盘价与指数作为基准，未更新日线时可用实时收盘补齐）
 - **内置交易日历**（2022-01-01 至 2027-12-31）：越界明确拒绝计算，不猜测周末/节假日
 - **前复权处理**：个股用前复权 `qfqday`，指数用不复权 `day`；盘中 K 线与已完成日线严格隔离
 - **脏数据拒绝**：行情解析器对异常数据直接拒绝并降级，不会静默产出错误结果
@@ -39,11 +39,11 @@ Get-FileHash .\yidong-calculator-*.apk -Algorithm SHA256
 
 ## 校验
 
-每个 Release 都会附上安装包的 SHA-256 与签名证书指纹：
+每个 Release 都会附上安装包的 SHA-256 与签名证书指纹。v1.2 安装包的校验信息：
 
 ```
-SHA-256        : d1322a4ac1ba0ae48f44d1ec2f8b648ca7c7d3293ecaf2f31b080911d46bb4d5
-证书 DN        : CN=Yidong Calculator, OU=Release, O=Yidong, C=CN
+SHA-256        : 20c1ef7b7b39cbb9f132f410de1eba8e443e02fd7d9acfb0b0c81267ae455fdd
+证书 DN        : CN=Yidong Calculator, OU=Release, O=Yidong, L=NA, ST=NA, C=CN
 证书指纹       : 6F:5A:F0:BC:96:C8:1E:C4:1A:CB:80:51:45:6A:49:E8:
                  30:9C:1E:33:7D:01:E1:90:39:85:03:8B:AE:4B:D6:2F
 ```

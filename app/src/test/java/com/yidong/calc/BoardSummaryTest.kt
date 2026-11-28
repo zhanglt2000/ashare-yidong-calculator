@@ -90,4 +90,15 @@ class BoardSummaryTest {
         val incomplete = result(path(true, true)).copy(windowResults = emptyList())
         assertEquals("暂时无法判断今日涨停是否会触发异动", boardSummary(incomplete, "20261019")[0])
     }
+
+    @Test fun nextSessionSummaryUsesTargetDayLabelAndStartDate() {
+        val nextDayResult = result(path(true, false, true, true, true)).copy(
+            today = "20261019",
+            baselineDate = "20261016",
+        )
+        assertEquals(listOf(
+            "10-19 涨停不会触发异动",
+            "下一个连板窗口需压异动：2天（从10-19起），最多可连续3个满板",
+        ), boardSummary(nextDayResult, today = "20261019", dayLabel = "10-19", startLabel = "从10-19起"))
+    }
 }

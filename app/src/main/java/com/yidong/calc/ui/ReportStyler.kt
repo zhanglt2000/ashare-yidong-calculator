@@ -43,7 +43,7 @@ object ReportStyler {
                     spanned.setSpan(RelativeSizeSpan(1.15f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     accent
                 }
-                trimmed.startsWith("🎯") -> {
+                trimmed.startsWith("🎯") || trimmed.startsWith("🔄") -> {
                     spanned.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     spanned.setSpan(RelativeSizeSpan(1.08f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     warn

@@ -24,6 +24,9 @@ class RegressionSuiteTest {
     @Test fun engineDailyFallbackAndIndexFallback() =
         YidongEngineTest.testDailyFallbackAndIndexFallback()
 
+    @Test fun engineTargetDateAdvancesToNextSession() =
+        YidongEngineTest.testTargetDateAdvancesCalculationToNextSession()
+
     @Test fun realtimeTencentParser() =
         RealtimeDataSourcesTest.tencentParserReadsStockAndIndexAndKeepsTimestamp()
 
