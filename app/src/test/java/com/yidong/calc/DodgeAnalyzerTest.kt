@@ -111,13 +111,16 @@ class DodgeAnalyzerTest {
         assertEquals(true, dodge.conditions[2].passed)  // body +2.07 >= 1.065
         assertEquals(true, dodge.conditions[3].passed)  // unsealed & above MA5
 
+        assertEquals("需拉 +0.37 元", dodge.badgeText)
+
         val formatted = YidongReportFormatter.format(result, includePricePercent = true, includeDodgeGuidance = true)
-        assertTrue(formatted.contains("绕异动实时判断"))
+        assertTrue(formatted.contains("绕异动实时"))
         assertTrue(formatted.contains("36.94 ~ 37.86"))
         assertTrue(formatted.contains("1.065"))
+        assertTrue(formatted.contains("条件:"))
         // Golden compatibility: default format() without includeDodgeGuidance omits dodge section.
         val compat = YidongReportFormatter.format(result)
-        assertFalse(compat.contains("绕异动实时判断"))
+        assertFalse(compat.contains("绕异动"))
     }
 
     @Test
@@ -188,6 +191,9 @@ class DodgeAnalyzerTest {
         assertFalse(dodge.hasReachableFirstBand)
         assertTrue(dodge.blockerReason!!.contains("上影额度已耗尽"))
         assertEquals(false, dodge.conditions[1].passed)
+        val report = YidongReportFormatter.format(result, includeDodgeGuidance = true)
+        assertTrue(report.contains("今日窗口关闭"))
+        assertFalse(report.contains("条件:"))
     }
 
     @Test
@@ -243,6 +249,10 @@ class DodgeAnalyzerTest {
         )
         assertEquals(DodgeOutcome.TRIGGERED_ANOMALY, triggered.dodgeAnalysis!!.outcome)
         assertEquals(9.98, triggered.dodgeAnalysis!!.tightHang, 1e-9)
+        val triggeredReport = YidongReportFormatter.format(triggered, includeDodgeGuidance = true)
+        assertTrue(triggeredReport.contains("挂单"))
+        assertFalse(triggeredReport.contains("首次带"))
+        assertFalse(triggeredReport.contains("条件:"))
 
         // Index surges +20% -> today's 10d trigger jumps to 11.00 > limitUp 10.45 -> sealing at 10.45 does NOT trigger!
         val sealed = YidongEngine.calculate(
@@ -296,8 +306,10 @@ class DodgeAnalyzerTest {
         assertFalse(dodge.hasReachableFirstBand)
         assertEquals(false, dodge.conditions[0].passed)
         val report = YidongReportFormatter.format(result, includeDodgeGuidance = true)
-        assertTrue(report.contains("不能首次转入绕异动"))
-        assertFalse(report.contains("→ 转绕异动续持"))
+        assertTrue(report.contains("不可首入"))
+        assertTrue(report.contains("状态:"))
+        assertFalse(report.contains("首次带"))
+        assertFalse(report.contains("→转绕异动"))
     }
 
     @Test
@@ -436,8 +448,10 @@ class DodgeAnalyzerTest {
         assertTrue(dodge.prevWall)
         val recap = requireNotNull(dodge.baselineRecap)
         assertTrue(recap.qualifiesFirst)
-        assertTrue(recap.summary.contains("已达首次绕异动形态"))
+        assertTrue(recap.summary.contains("已达首次绕异动"))
         assertTrue(res.text.contains("绕异动预判"))
+        assertTrue(res.text.contains("开盘门槛:"))
+        assertFalse(res.text.contains("开盘后"))
     }
 
     private fun weekdayDates(count: Int): List<String> {
