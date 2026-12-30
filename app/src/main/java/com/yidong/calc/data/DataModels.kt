@@ -47,16 +47,15 @@ data class RealtimeRequest(
     val stockCode: String,
     val indexCode: String
 ) {
+    val canonicalStockCode: String
+    val canonicalIndexCode: String
+
     init {
         require(stockCode.isNotBlank()) { "stockCode must not be blank" }
         require(indexCode.isNotBlank()) { "indexCode must not be blank" }
+        canonicalStockCode = MarketSymbols.canonicalCode(stockCode)
+        canonicalIndexCode = MarketSymbols.canonicalIndexCode(indexCode)
     }
-
-    val canonicalStockCode: String
-        get() = MarketSymbols.canonicalCode(stockCode)
-
-    val canonicalIndexCode: String
-        get() = MarketSymbols.canonicalIndexCode(indexCode)
 }
 
 data class HistoricalRequest(
@@ -75,18 +74,16 @@ data class HistoricalRequest(
      */
     val isolateAsOfDateBar: Boolean = true
 ) {
+    val canonicalCode: String
+    val normalizedAsOfDateYmd: String
+
     init {
         require(code.isNotBlank()) { "code must not be blank" }
         require(limit > 0) { "limit must be positive" }
         require(minimumCompletedBars >= 0) { "minimumCompletedBars must not be negative" }
-        DateTokens.normalize(asOfDateYmd)
+        canonicalCode = MarketSymbols.canonicalCode(code)
+        normalizedAsOfDateYmd = DateTokens.normalize(asOfDateYmd)
     }
-
-    val canonicalCode: String
-        get() = MarketSymbols.canonicalCode(code)
-
-    val normalizedAsOfDateYmd: String
-        get() = DateTokens.normalize(asOfDateYmd)
 }
 
 data class RealtimeQuote(
@@ -102,8 +99,10 @@ data class RealtimeQuote(
     val source: MarketDataSource,
     val fetchedAtMillis: Long
 ) {
+    val canonicalCode: String
+
     init {
-        MarketSymbols.canonicalCode(code)
+        canonicalCode = MarketSymbols.canonicalCode(code)
         require(price.isFinite() && price > 0.0) { "price must be finite and positive" }
         require(preClose == null || (preClose.isFinite() && preClose > 0.0)) {
             "preClose must be finite and positive when present"
@@ -118,9 +117,6 @@ data class RealtimeQuote(
             require(high >= low) { "high must not be below low" }
         }
     }
-
-    val canonicalCode: String
-        get() = MarketSymbols.canonicalCode(code)
 }
 
 data class DailyBar(
@@ -132,8 +128,10 @@ data class DailyBar(
     val volume: Double? = null,
     val amount: Double? = null
 ) {
+    val normalizedDateYmd: String
+
     init {
-        DateTokens.normalize(dateYmd)
+        normalizedDateYmd = DateTokens.normalize(dateYmd)
         require(open.isFinite() && open > 0.0) { "open must be finite and positive" }
         require(close.isFinite() && close > 0.0) { "close must be finite and positive" }
         require(high.isFinite() && high > 0.0) { "high must be finite and positive" }
@@ -144,9 +142,6 @@ data class DailyBar(
         require(volume == null || (volume.isFinite() && volume >= 0.0)) { "volume is dirty" }
         require(amount == null || (amount.isFinite() && amount >= 0.0)) { "amount is dirty" }
     }
-
-    val normalizedDateYmd: String
-        get() = DateTokens.normalize(dateYmd)
 }
 
 data class HistoricalSeries(
@@ -161,25 +156,26 @@ data class HistoricalSeries(
     val isolateAsOfDateBar: Boolean = true,
     val diagnostics: List<SourceDiagnostic> = emptyList()
 ) {
+    val canonicalCode: String
+    val normalizedAsOfDateYmd: String
+
     init {
-        MarketSymbols.canonicalCode(code)
-        DateTokens.normalize(asOfDateYmd)
+        canonicalCode = MarketSymbols.canonicalCode(code)
+        normalizedAsOfDateYmd = DateTokens.normalize(asOfDateYmd)
         require(fetchedAtMillis >= 0L) { "fetchedAtMillis must not be negative" }
-        require(completedBars.zipWithNext().all { (a, b) -> a.normalizedDateYmd < b.normalizedDateYmd }) {
-            "completedBars must be strictly ascending"
-        }
-        if (isolateAsOfDateBar) {
-            require(completedBars.none { it.normalizedDateYmd == DateTokens.normalize(asOfDateYmd) }) {
-                "as-of-date bar must not be mixed into completedBars"
+        val count = completedBars.size
+        var prevDate: String? = null
+        for (i in 0 until count) {
+            val date = completedBars[i].normalizedDateYmd
+            if (prevDate != null && prevDate >= date) {
+                throw IllegalArgumentException("completedBars must be strictly ascending")
             }
+            if (isolateAsOfDateBar && date == normalizedAsOfDateYmd) {
+                throw IllegalArgumentException("as-of-date bar must not be mixed into completedBars")
+            }
+            prevDate = date
         }
     }
-
-    val canonicalCode: String
-        get() = MarketSymbols.canonicalCode(code)
-
-    val normalizedAsOfDateYmd: String
-        get() = DateTokens.normalize(asOfDateYmd)
 }
 
 data class ProviderRealtimeResult(

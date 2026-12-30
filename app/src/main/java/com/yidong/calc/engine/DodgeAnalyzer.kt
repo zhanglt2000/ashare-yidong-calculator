@@ -1,6 +1,5 @@
 package com.yidong.calc.engine
 
-import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -23,12 +22,11 @@ internal object DodgeAnalyzer {
     private const val FIRST_ENTRY_BLOCKED = "昨日未压10日线，不可首入"
 
     fun analyze(
-        effectiveTd: List<String>,
         tPos: Int,
         today: String,
         baselineDate: String?,
         stockBars: List<DailyBar>,
-        dailyIndexByDate: Map<String, DailyBar>,
+        series: AlignedPriceSeries,
         pNow: Double,
         pPre: Double,
         openNow: Double?,
@@ -44,27 +42,21 @@ internal object DodgeAnalyzer {
         val tenDayWindow = windowResults.firstOrNull { it.label == tenDayRule.label } ?: return null
         if (tPos < tenDayRule.window) return null
 
-        val stockCloseOnOrBefore: (String) -> Double? = { date ->
-            stockBars.lastOrNull { it.tradeDate <= date }?.close
-        }
-        val indexExact: (String) -> Double? = { date -> dailyIndexByDate[date]?.close }
-
         val isPreview = baselineDate != null
         val dev10MinFirst = DEV10_MIN_FIRST
         val dev10MinContinue = DEV10_MIN_CONTINUE
         val dev10Near = tenDayRule.threshold - NEAR_DEV10_MARGIN
 
-        val prevDay = effectiveTd[tPos - 1]
-        val prevIndex = indexExact(prevDay) ?: return null
+        val prevIndex = series.indexExactFirstAt(tPos - 1)
+        if (!(prevIndex > 0.0)) return null
         val prev10dTrigger = minPriceForDeviation(
             evalPos = tPos,
             window = tenDayRule.window,
             targetDeviationPct = tenDayRule.threshold,
             evalIndex = prevIndex,
-            effectiveTd = effectiveTd,
-            stockCloseOnOrBefore = stockCloseOnOrBefore,
-            indexExact = indexExact,
-        ) ?: return null
+            series = series,
+        )
+        if (prev10dTrigger.isNaN()) return null
         val prevWall = prev10dTrigger <= limitUp + TRIGGER_EPS
         val todayRealtimeWall = tenDayWindow.trigger <= limitUp + TRIGGER_EPS
         val tomorrowWall = tenDayWindow.triggerTomorrow <= tail.nextLimitUp + TRIGGER_EPS
@@ -74,33 +66,26 @@ internal object DodgeAnalyzer {
             window = tenDayRule.window,
             targetDeviationPct = dev10MinFirst,
             evalIndex = indexNow,
-            effectiveTd = effectiveTd,
-            stockCloseOnOrBefore = stockCloseOnOrBefore,
-            indexExact = indexExact,
-        ) ?: return null
+            series = series,
+        )
+        if (firstDeviationFloor.isNaN()) return null
         val continueDeviationFloor = minPriceForDeviation(
             evalPos = tPos,
             window = tenDayRule.window,
             targetDeviationPct = dev10MinContinue,
             evalIndex = indexNow,
-            effectiveTd = effectiveTd,
-            stockCloseOnOrBefore = stockCloseOnOrBefore,
-            indexExact = indexExact,
-        ) ?: return null
+            series = series,
+        )
+        if (continueDeviationFloor.isNaN()) return null
 
-        val barsBeforeEval = stockBars.filter { it.tradeDate < today }
-        val sum4 = if (barsBeforeEval.size >= 4) {
-            barsBeforeEval.takeLast(4).sumOf { it.close }
-        } else {
-            null
-        }
-        val ma5Floor = sum4?.let { YidongConventions.triggerPrices(it / 4.0).trigger }
-        val ma5Current = if (sum4 != null && !isPreview) {
+        val sum4 = sumLast4Before(stockBars, today)
+        val ma5Floor = if (!sum4.isNaN()) YidongConventions.triggerPrices(sum4 / 4.0).trigger else null
+        val ma5Current = if (!sum4.isNaN() && !isPreview) {
             YidongConventions.round2((sum4 + pNow) / 5.0)
         } else {
             null
         }
-        val aboveMa5 = if (sum4 != null && !isPreview) {
+        val aboveMa5 = if (!sum4.isNaN() && !isPreview) {
             pNow + TRIGGER_EPS >= sum4 / 4.0
         } else {
             null
@@ -110,24 +95,22 @@ internal object DodgeAnalyzer {
         val evalHigh = if (isPreview) null else highNow?.takeIf { it.isFinite() && it > 0.0 }
         val currentDev10 = tenDayWindow.deviation
         val dev10AtHigh = evalHigh?.let {
-            maxDeviationAtPrice(
+            val v = maxDeviationAtPrice(
                 evalPos = tPos,
                 window = tenDayRule.window,
                 price = it,
                 evalIndex = indexNow,
-                effectiveTd = effectiveTd,
-                stockCloseOnOrBefore = stockCloseOnOrBefore,
-                indexExact = indexExact,
+                series = series,
             )
+            if (v.isNaN()) null else v
         }
 
         val baselineRecap = if (isPreview && baselineDate != null && tPos >= tenDayRule.window + 1) {
             evaluateBaselineRecap(
                 baselinePos = tPos - 1,
                 baselineDate = baselineDate,
-                effectiveTd = effectiveTd,
                 stockBars = stockBars,
-                indexExact = indexExact,
+                series = series,
                 rules = rules,
                 tenDayRule = tenDayRule,
                 limitPct = limitPct,
@@ -163,7 +146,10 @@ internal object DodgeAnalyzer {
         val bodyMinClose = evalOpen?.let { YidongConventions.triggerPrices(it + minBodyYuan).trigger }
         val shadowMinClose = evalHigh?.let { YidongConventions.triggerPrices(it - maxShadowYuan).trigger }
 
-        val requiredFloor = listOfNotNull(firstDeviationFloor, ma5Floor, bodyMinClose, shadowMinClose).max()
+        var requiredFloor = firstDeviationFloor
+        if (ma5Floor != null && ma5Floor > requiredFloor) requiredFloor = ma5Floor
+        if (bodyMinClose != null && bodyMinClose > requiredFloor) requiredFloor = bodyMinClose
+        if (shadowMinClose != null && shadowMinClose > requiredFloor) requiredFloor = shadowMinClose
         val hasValidFirstBand = prevWall && firstDeviationFloor <= dodgeCeil + TRIGGER_EPS
         val hasReachableFirstBand = hasValidFirstBand && requiredFloor <= dodgeCeil + TRIGGER_EPS
 
@@ -348,38 +334,34 @@ internal object DodgeAnalyzer {
     private fun evaluateBaselineRecap(
         baselinePos: Int,
         baselineDate: String,
-        effectiveTd: List<String>,
         stockBars: List<DailyBar>,
-        indexExact: (String) -> Double?,
+        series: AlignedPriceSeries,
         rules: List<CalculationRule>,
         tenDayRule: CalculationRule,
         limitPct: Double,
         dev10MinFirst: Double,
         dev10MinContinue: Double,
     ): DodgeRecap? {
-        val bar = stockBars.lastOrNull { it.tradeDate == baselineDate } ?: return null
-        val indexClose = indexExact(baselineDate) ?: return null
-        val stockCloseOnOrBefore: (String) -> Double? = { date ->
-            stockBars.lastOrNull { it.tradeDate <= date }?.close
-        }
-        val prevDay = effectiveTd[baselinePos - 1]
+        val bar = findLastExactBar(stockBars, baselineDate) ?: return null
+        val indexClose = series.indexExactFirstAt(baselinePos)
+        if (!(indexClose > 0.0)) return null
         val preClose = bar.preClose?.takeIf { it.isFinite() && it > 0.0 }
-            ?: stockCloseOnOrBefore(prevDay)
+            ?: series.stockFloorAt(baselinePos - 1).takeIf { it > 0.0 }
             ?: return null
-        val prevIndex = indexExact(prevDay) ?: return null
+        val prevIndex = series.indexExactFirstAt(baselinePos - 1)
+        if (!(prevIndex > 0.0)) return null
         val baselineLimitUp = YidongConventions.round2(preClose * (1.0 + limitPct))
         val prev10dTrig = minPriceForDeviation(
             evalPos = baselinePos,
             window = tenDayRule.window,
             targetDeviationPct = tenDayRule.threshold,
             evalIndex = prevIndex,
-            effectiveTd = effectiveTd,
-            stockCloseOnOrBefore = stockCloseOnOrBefore,
-            indexExact = indexExact,
-        ) ?: return null
+            series = series,
+        )
+        if (prev10dTrig.isNaN()) return null
         val prevWall = prev10dTrig <= baselineLimitUp + TRIGGER_EPS
 
-        var dev10: Double? = null
+        var dev10 = Double.NaN
         var triggered = false
         for (rule in rules) {
             if (baselinePos < rule.window) continue
@@ -388,19 +370,19 @@ internal object DodgeAnalyzer {
                 window = rule.window,
                 price = bar.close,
                 evalIndex = indexClose,
-                effectiveTd = effectiveTd,
-                stockCloseOnOrBefore = stockCloseOnOrBefore,
-                indexExact = indexExact,
-            ) ?: continue
+                series = series,
+            )
+            if (dev.isNaN()) continue
             if (rule.window == 10) dev10 = dev
             if (dev + TRIGGER_EPS >= rule.threshold) triggered = true
         }
-        val actualDev10 = dev10 ?: return null
+        if (dev10.isNaN()) return null
+        val actualDev10 = dev10
         val sealed = bar.close + TRIGGER_EPS >= baselineLimitUp
 
-        val barsBefore = stockBars.filter { it.tradeDate < baselineDate }
-        val aboveMa5 = if (barsBefore.size >= 4) {
-            bar.close + TRIGGER_EPS >= barsBefore.takeLast(4).sumOf { it.close } / 4.0
+        val sum4Before = sumLast4Before(stockBars, baselineDate)
+        val aboveMa5 = if (!sum4Before.isNaN()) {
+            bar.close + TRIGGER_EPS >= sum4Before / 4.0
         } else {
             null
         }
@@ -466,26 +448,59 @@ internal object DodgeAnalyzer {
         )
     }
 
+    private fun sumLast4Before(stockBars: List<DailyBar>, beforeDate: String): Double {
+        var count = 0
+        var c0 = 0.0
+        var c1 = 0.0
+        var c2 = 0.0
+        var c3 = 0.0
+        var i = stockBars.size - 1
+        while (i >= 0 && count < 4) {
+            val bar = stockBars[i]
+            if (bar.tradeDate < beforeDate) {
+                when (count) {
+                    0 -> c0 = bar.close
+                    1 -> c1 = bar.close
+                    2 -> c2 = bar.close
+                    else -> c3 = bar.close
+                }
+                count++
+            }
+            i--
+        }
+        // Sum in chronological order to match barsBeforeEval.takeLast(4).sumOf { it.close } bit-for-bit.
+        return if (count == 4) (((c3 + c2) + c1) + c0) else Double.NaN
+    }
+
+    private fun findLastExactBar(stockBars: List<DailyBar>, date: String): DailyBar? {
+        for (i in stockBars.size - 1 downTo 0) {
+            val bar = stockBars[i]
+            val cmp = bar.tradeDate.compareTo(date)
+            if (cmp == 0) return bar
+            if (cmp < 0) return null
+        }
+        return null
+    }
+
     private fun minPriceForDeviation(
         evalPos: Int,
         window: Int,
         targetDeviationPct: Double,
         evalIndex: Double,
-        effectiveTd: List<String>,
-        stockCloseOnOrBefore: (String) -> Double?,
-        indexExact: (String) -> Double?,
-    ): Double? {
-        var minRaw: Double? = null
+        series: AlignedPriceSeries,
+    ): Double {
+        var minRaw = Double.POSITIVE_INFINITY
+        val factor = 1.0 + targetDeviationPct / 100.0
         for (n in 1..window) {
-            val baseDate = effectiveTd.getOrNull(evalPos - n) ?: continue
-            val basePrice = stockCloseOnOrBefore(baseDate) ?: continue
-            val baseIndex = indexExact(baseDate) ?: continue
-            if (basePrice <= 0.0 || baseIndex <= 0.0) continue
-            val indexChange = (evalIndex - baseIndex) / baseIndex
-            val raw = basePrice * (1.0 + targetDeviationPct / 100.0 + indexChange)
-            if (minRaw == null || raw < minRaw) minRaw = raw
+            val basePos = evalPos - n
+            if (basePos < 0) break
+            val basePrice = series.stockFloorAt(basePos)
+            val baseIndex = series.indexExactFirstAt(basePos)
+            if (!(basePrice > 0.0) || !(baseIndex > 0.0)) continue
+            val raw = basePrice * (factor + (evalIndex - baseIndex) / baseIndex)
+            if (raw < minRaw) minRaw = raw
         }
-        return minRaw?.let { YidongConventions.triggerPrices(it).trigger }
+        return if (minRaw == Double.POSITIVE_INFINITY) Double.NaN else YidongConventions.triggerCents(minRaw) / 100.0
     }
 
     private fun maxDeviationAtPrice(
@@ -493,20 +508,19 @@ internal object DodgeAnalyzer {
         window: Int,
         price: Double,
         evalIndex: Double,
-        effectiveTd: List<String>,
-        stockCloseOnOrBefore: (String) -> Double?,
-        indexExact: (String) -> Double?,
-    ): Double? {
-        var maxDev: Double? = null
+        series: AlignedPriceSeries,
+    ): Double {
+        var maxDev = Double.NEGATIVE_INFINITY
         for (n in 1..window) {
-            val baseDate = effectiveTd.getOrNull(evalPos - n) ?: continue
-            val basePrice = stockCloseOnOrBefore(baseDate) ?: continue
-            val baseIndex = indexExact(baseDate) ?: continue
-            if (basePrice <= 0.0 || baseIndex <= 0.0) continue
+            val basePos = evalPos - n
+            if (basePos < 0) break
+            val basePrice = series.stockFloorAt(basePos)
+            val baseIndex = series.indexExactFirstAt(basePos)
+            if (!(basePrice > 0.0) || !(baseIndex > 0.0)) continue
             val dev = ((price - basePrice) / basePrice - (evalIndex - baseIndex) / baseIndex) * 100.0
-            if (maxDev == null || dev > maxDev) maxDev = dev
+            if (dev > maxDev) maxDev = dev
         }
-        return maxDev
+        return if (maxDev == Double.NEGATIVE_INFINITY) Double.NaN else maxDev
     }
 
     private fun resolveBlockerReason(
@@ -725,23 +739,15 @@ internal object DodgeAnalyzer {
 
     private fun hasRange(floor: Double, ceil: Double): Boolean = floor <= ceil + TRIGGER_EPS
 
-    private fun f0(value: Double): String =
-        String.format(Locale.US, "%.0f", YidongConventions.pythonRound(value, 0))
+    private fun f0(value: Double): String = FastNumberFormat.f0Python(value)
 
-    private fun f1(value: Double): String =
-        String.format(Locale.US, "%.1f", YidongConventions.pythonRound(value, 1))
+    private fun f1(value: Double): String = FastNumberFormat.f1Python(value)
 
-    private fun f2(value: Double): String =
-        String.format(Locale.US, "%.2f", YidongConventions.pythonRound(value, 2))
+    private fun f2(value: Double): String = FastNumberFormat.f2Python(value)
 
-    private fun f3Trim(value: Double): String {
-        val raw = String.format(Locale.US, "%.3f", value)
-        return if (raw.endsWith("0")) raw.dropLast(1) else raw
-    }
+    private fun f3Trim(value: Double): String = FastNumberFormat.f3TrimHalfUp(value)
 
-    private fun signedYuan(value: Double): String =
-        String.format(Locale.US, "%+.2f 元", value)
+    private fun signedYuan(value: Double): String = FastNumberFormat.signed2HalfUp(value) + " 元"
 
-    private fun signed2(value: Double): String =
-        String.format(Locale.US, "%+.2f", YidongConventions.pythonRound(value, 2))
+    private fun signed2(value: Double): String = FastNumberFormat.signed2Python(value)
 }

@@ -81,6 +81,8 @@ class MainActivity : android.app.Activity() {
     private lateinit var reportViewWrapper: LinearLayout
     private lateinit var reportView: TextView
     private var detailExpanded = false
+    private var pendingDetailText: String? = null
+    private var detailStyled = false
     private lateinit var historyBar: LinearLayout
     private lateinit var historyRow: LinearLayout
     private lateinit var historyScroll: HorizontalScrollView
@@ -125,6 +127,12 @@ class MainActivity : android.app.Activity() {
         applySystemTheme()
         loadHistory()
         renderHistory()
+        // Pre-warm bundled trading calendar and system TLS truststore off the UI thread
+        // so the user's first query pays zero cold-start initialization penalty.
+        historyWorker.execute {
+            runCatching { (analysisController as? LocalAnalysisController)?.warmupCalendar() }
+            runCatching { javax.net.ssl.SSLContext.getDefault() }
+        }
         fillMissingHistoryNames()
     }
 
@@ -306,7 +314,7 @@ class MainActivity : android.app.Activity() {
                 cancelSearch()
                 if (!s.isNullOrBlank()) {
                     searchRunnable = Runnable { searchStocks(false) }
-                    mainHandler.postDelayed(searchRunnable!!, 280)
+                    mainHandler.postDelayed(searchRunnable!!, 160)
                 }
             }
             override fun afterTextChanged(s: Editable?) {}
@@ -883,7 +891,7 @@ class MainActivity : android.app.Activity() {
         val status = statusView.text.toString()
         val tone = currentTone
         val loading = calculating
-        val oldReport = reportView.text.toString()
+        val oldReport = pendingDetailText ?: reportView.text.toString()
         val hadCover = emptyState.visibility == View.VISIBLE
         val expanded = detailExpanded
         val oldScroll = pageContent.parent as ScrollView
@@ -1086,6 +1094,8 @@ class MainActivity : android.app.Activity() {
     }
 
     private fun showPlainReport(styledText: CharSequence) {
+        pendingDetailText = null
+        detailStyled = true
         detailCard.visibility = View.VISIBLE
         detailToggleRow.visibility = View.GONE
         detailDivider.visibility = View.GONE
@@ -1099,13 +1109,21 @@ class MainActivity : android.app.Activity() {
         setCalculating(false)
         when (result) {
             is AnalysisResult.Report -> {
-                reportView.text = ReportStyler.style(this, result.text)
+                pendingDetailText = result.text
+                detailStyled = false
                 copyButton.isEnabled = result.text.isNotBlank()
                 copyButton.alpha = if (result.text.isNotBlank()) 1f else 0.5f
+                var historyChanged = false
                 HistoryStockNames.usableName(code, result.structured?.stockName)?.let { name ->
-                    preferences.edit().putString("$NAME_KEY_PREFIX$code", name).apply()
+                    val nameKey = "$NAME_KEY_PREFIX$code"
+                    if (preferences.getString(nameKey, null) != name) {
+                        preferences.edit().putString(nameKey, name).apply()
+                        historyChanged = true
+                    }
                 }
-                updateTriggerBadge(code, result.structured)
+                if (updateTriggerBadge(code, result.structured) || historyChanged) {
+                    renderHistory()
+                }
                 renderStructured(result)
                 setStatus(
                     getString(R.string.completed_status, result.dataStatus),
@@ -1136,7 +1154,7 @@ class MainActivity : android.app.Activity() {
         val structured = result.structured?.takeIf { it.error == null }
         if (structured == null) {
             cardsContainer.visibility = View.GONE
-            showPlainReport(reportView.text)
+            showPlainReport(ReportStyler.style(this, result.text))
             return
         }
 
@@ -1168,6 +1186,12 @@ class MainActivity : android.app.Activity() {
         detailDivider.visibility = vis
         reportViewWrapper.visibility = vis
         reportView.visibility = vis
+        if (detailExpanded && !detailStyled) {
+            pendingDetailText?.let { raw ->
+                reportView.text = ReportStyler.style(this, raw)
+                detailStyled = true
+            }
+        }
     }
 
     private fun buildUnavailableReport(code: String, message: String): String {
@@ -1258,23 +1282,31 @@ class MainActivity : android.app.Activity() {
 
     private fun applySilentRefresh(code: String, result: AnalysisResult.Report) {
         currentResult = code to result
-        reportView.text = ReportStyler.style(this, result.text)
+        pendingDetailText = result.text
+        detailStyled = false
+        if (detailExpanded) {
+            reportView.text = ReportStyler.style(this, result.text)
+            detailStyled = true
+        }
         copyButton.isEnabled = result.text.isNotBlank()
         copyButton.alpha = if (result.text.isNotBlank()) 1f else 0.5f
-        updateTriggerBadge(code, result.structured)
+        if (updateTriggerBadge(code, result.structured)) {
+            renderHistory()
+        }
         val structured = result.structured?.takeIf { it.error == null }
         if (structured != null) {
             cardsContainer.removeAllViews()
             cardsContainer.addView(StructuredReportView.build(this, structured, result.intraday))
             cardsContainer.visibility = View.VISIBLE
         }
-        val timeText = LocalTime.now(ZoneId.of("Asia/Shanghai")).format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+        val timeText = LocalTime.now(SHANGHAI_ZONE).format(TIME_FORMATTER)
         setStatus("实时已更新 ($timeText) · ${result.dataStatus}", StatusTone.OK)
     }
 
     private fun copyReport() {
         val clipboard = getSystemService(ClipboardManager::class.java)
-        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.report_title), reportView.text))
+        val textToCopy = (currentResult?.second as? AnalysisResult.Report)?.text ?: reportView.text
+        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.report_title), textToCopy))
         Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
     }
 
@@ -1339,8 +1371,9 @@ class MainActivity : android.app.Activity() {
             return
         }
 
+        val shanghaiToday = LocalDate.now(SHANGHAI_ZONE).format(DateTimeFormatter.BASIC_ISO_DATE)
         recentCodes.forEach { code ->
-            val triggerBadge = loadTriggerBadge(code)
+            val triggerBadge = loadTriggerBadge(code, shanghaiToday)
             val name = preferences.getString("$NAME_KEY_PREFIX$code", null)
             val label = if (name.isNullOrBlank()) code else "$name $code"
             val chip = Button(this).apply {
@@ -1397,7 +1430,7 @@ class MainActivity : android.app.Activity() {
         if (missing.isEmpty()) return
         historyWorker.execute {
             val names = try {
-                HistoryStockNames.fetch(missing, JavaNetHttpTransport())
+                HistoryStockNames.fetch(missing, JavaNetHttpTransport.shared)
             } catch (_: Exception) {
                 emptyMap()
             }
@@ -1426,32 +1459,32 @@ class MainActivity : android.app.Activity() {
     private fun updateTriggerBadge(
         code: String,
         result: com.yidong.calc.engine.YidongResult?,
-    ) {
+    ): Boolean {
         val key = "$TRIGGER_BADGE_KEY_PREFIX$code"
         val triggers = result?.recentTriggers.orEmpty()
+        val previous = preferences.getString(key, null)
         if (triggers.isEmpty()) {
+            if (previous == null) return false
             preferences.edit().remove(key).apply()
-        } else {
-            val newest = triggers.minByOrNull { it.tradingDaysAgo }!!
-            val through = triggers.mapNotNull { it.displayThroughDate }.maxOrNull()
-                ?: newest.triggerDate
-            val labels = triggers.joinToString("+") { it.ruleLabel }
-            preferences.edit()
-                .putString(key, "${newest.triggerDate}|$through|$labels")
-                .apply()
+            return true
         }
-        renderHistory()
+        val newest = triggers.minByOrNull { it.tradingDaysAgo }!!
+        val through = triggers.mapNotNull { it.displayThroughDate }.maxOrNull()
+            ?: newest.triggerDate
+        val labels = triggers.joinToString("+") { it.ruleLabel }
+        val encoded = "${newest.triggerDate}|$through|$labels"
+        if (previous == encoded) return false
+        preferences.edit().putString(key, encoded).apply()
+        return true
     }
 
-    private fun loadTriggerBadge(code: String): TriggerBadge? {
+    private fun loadTriggerBadge(code: String, shanghaiToday: String): TriggerBadge? {
         val key = "$TRIGGER_BADGE_KEY_PREFIX$code"
         val parts = preferences.getString(key, null)?.split('|', limit = 3) ?: return null
         if (parts.size != 3 || parts[0].length != 8 || parts[1].length != 8) {
             preferences.edit().remove(key).apply()
             return null
         }
-        val shanghaiToday = LocalDate.now(ZoneId.of("Asia/Shanghai"))
-            .format(DateTimeFormatter.BASIC_ISO_DATE)
         if (shanghaiToday > parts[1]) {
             preferences.edit().remove(key).apply()
             return null
@@ -1521,6 +1554,8 @@ class MainActivity : android.app.Activity() {
     }
 
     private companion object {
+        val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+        val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
         const val PREFERENCES_NAME = "yidong_ui_preferences"
         const val HISTORY_KEY = "recent_codes"
         const val NAME_KEY_PREFIX = "recent_name_"

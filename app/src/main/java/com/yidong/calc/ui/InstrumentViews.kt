@@ -12,7 +12,7 @@ import android.graphics.Typeface
 import android.util.TypedValue
 import android.view.View
 import com.yidong.calc.data.IntradaySeries
-import java.util.Locale
+import com.yidong.calc.engine.FastNumberFormat
 
 /**
  * Custom Canvas glyphs for Cover capability rows (replacing generic 01/02/03 numbers).
@@ -215,17 +215,46 @@ class ThemeSwatchView(
 /**
  * Intraday minute-by-minute price chart (09:30-11:30 / 13:00-15:00) with symmetric
  * preClose baseline, VWAP average line (when available), and optional tight redline marker.
+ *
+ * Precomputes smooth paths, shaders, and axis labels when data/size/theme change so
+ * [onDraw] performs zero heap allocations.
  */
 class IntradayChartView(context: Context) : View(context) {
-    private data class PlottedPoint(
-        val slot: Float,
-        val price: Double,
-        val avgPrice: Double?,
-    )
-
     private var preClose = 0.0
     private var tightTrigger: Double? = null
-    private var points: List<PlottedPoint> = emptyList()
+    private var pointCount = 0
+    private var slots = FloatArray(0)
+    private var prices = DoubleArray(0)
+    private var avgs = DoubleArray(0)
+
+    // Precomputed domain & label strings (computed once per setSeries)
+    private var maxP = 0.0
+    private var minP = 0.0
+    private var span = 1e-6
+    private var activeTrigger = Double.NaN
+    private var lastPriceAbovePreClose = true
+    private var maxPLabel = ""
+    private var minPLabel = ""
+    private var posPctLabel = ""
+    private var negPctLabel = ""
+
+    // Cached layout geometry & paths (rebuilt only on size/data/theme change)
+    private var cachedWidth = -1
+    private var cachedHeight = -1
+    private var cachedPaletteId: String? = null
+    private var geometryDirty = true
+    private var padL = 0f
+    private var padT = 0f
+    private var plotW = 0f
+    private var plotH = 0f
+    private var plotBottom = 0f
+    private var midX = 0f
+    private var midY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var trigY = Float.NaN
+    private var hasAvgPath = false
+    private var cachedTextSize = 0f
 
     private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -257,84 +286,183 @@ class IntradayChartView(context: Context) : View(context) {
     private val areaPath = Path()
     private val avgPath = Path()
     private val rect = RectF()
-    private var shaderHeight = -1f
-    private var shaderTop = 0f
-    private var shaderMid = 0f
-    private var shaderDanger = 0
-    private var shaderSafe = 0
     private var aboveShader: LinearGradient? = null
     private var belowShader: LinearGradient? = null
 
     fun setSeries(series: IntradaySeries, tightTrigger: Double? = null) {
         this.preClose = series.preClose
         this.tightTrigger = tightTrigger
-        this.points = series.points.mapNotNull { pt ->
-            val slot = slotOf(pt.timeHhmm) ?: return@mapNotNull null
-            PlottedPoint(slot, pt.price, pt.avgPrice)
+
+        val srcPoints = series.points
+        val n = srcPoints.size
+        if (slots.size < n) {
+            slots = FloatArray(n)
+            prices = DoubleArray(n)
+            avgs = DoubleArray(n)
         }
-        this.shaderHeight = -1f
-        invalidate()
-    }
-
-    private fun appendSmoothCurve(target: Path, coords: List<Pair<Float, Float>>, moveFirst: Boolean) {
-        if (coords.isEmpty()) return
-        val first = coords.first()
-        if (moveFirst) target.moveTo(first.first, first.second) else target.lineTo(first.first, first.second)
-        if (coords.size == 1) return
-        if (coords.size == 2) {
-            target.lineTo(coords[1].first, coords[1].second)
-            return
-        }
-        val m0x = (coords[0].first + coords[1].first) * 0.5f
-        val m0y = (coords[0].second + coords[1].second) * 0.5f
-        target.lineTo(m0x, m0y)
-        for (i in 1 until coords.lastIndex) {
-            val cur = coords[i]
-            val next = coords[i + 1]
-            val mx = (cur.first + next.first) * 0.5f
-            val my = (cur.second + next.second) * 0.5f
-            target.quadTo(cur.first, cur.second, mx, my)
-        }
-        val end = coords.last()
-        target.lineTo(end.first, end.second)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        if (preClose <= 0.0 || points.size < 2) return
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
-
-        val d = resources.displayMetrics.density
-        val p = AppTheme.current
-        val padL = 2f * d
-        val padR = 2f * d
-        val padT = 6f * d
-        val padB = 16f * d
-        val plotW = (w - padL - padR).coerceAtLeast(1f)
-        val plotH = (h - padT - padB).coerceAtLeast(1f)
-        val plotBottom = padT + plotH
-
+        var count = 0
         var maxDiff = preClose * 0.003
-        for (pt in points) {
-            maxDiff = maxOf(maxDiff, kotlin.math.abs(pt.price - preClose))
-            pt.avgPrice?.let { maxDiff = maxOf(maxDiff, kotlin.math.abs(it - preClose)) }
+        for (i in 0 until n) {
+            val pt = srcPoints[i]
+            val slot = slotOf(pt.timeHhmm)
+            if (slot < 0f) continue
+            val price = pt.price
+            val avg = pt.avgPrice ?: Double.NaN
+            slots[count] = slot
+            prices[count] = price
+            avgs[count] = avg
+            count++
+            val pd = kotlin.math.abs(price - preClose)
+            if (pd > maxDiff) maxDiff = pd
+            if (!avg.isNaN()) {
+                val ad = kotlin.math.abs(avg - preClose)
+                if (ad > maxDiff) maxDiff = ad
+            }
         }
+        this.pointCount = count
+
         val trig = tightTrigger?.takeIf {
             it.isFinite() && it > 0.0 && kotlin.math.abs(it - preClose) <= maxDiff * 1.15
         }
         if (trig != null) {
-            maxDiff = maxOf(maxDiff, kotlin.math.abs(trig - preClose))
+            activeTrigger = trig
+            val td = kotlin.math.abs(trig - preClose)
+            if (td > maxDiff) maxDiff = td
+        } else {
+            activeTrigger = Double.NaN
         }
 
-        val maxP = preClose + maxDiff
-        val minP = preClose - maxDiff
-        val span = (maxP - minP).coerceAtLeast(1e-6)
-        val pctSpan = (maxDiff / preClose) * 100.0
+        maxP = preClose + maxDiff
+        minP = preClose - maxDiff
+        span = (maxP - minP).coerceAtLeast(1e-6)
+        lastPriceAbovePreClose = count == 0 || prices[count - 1] >= preClose
 
-        fun xOf(slot: Float): Float = padL + (slot / 240f) * plotW
-        fun yOf(price: Double): Float = padT + (((maxP - price) / span).toFloat() * plotH)
+        val pctSpan = if (preClose > 0.0) (maxDiff / preClose) * 100.0 else 0.0
+        val pctStr = FastNumberFormat.f2HalfUp(pctSpan)
+        maxPLabel = FastNumberFormat.f2HalfUp(maxP)
+        minPLabel = FastNumberFormat.f2HalfUp(minP)
+        posPctLabel = "+$pctStr%"
+        negPctLabel = "-$pctStr%"
+
+        geometryDirty = true
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        geometryDirty = true
+    }
+
+    private fun rebuildGeometry(w: Float, h: Float, p: AppTheme.Palette) {
+        val d = resources.displayMetrics.density
+        padL = 2f * d
+        val padR = 2f * d
+        padT = 6f * d
+        val padB = 16f * d
+        plotW = (w - padL - padR).coerceAtLeast(1f)
+        plotH = (h - padT - padB).coerceAtLeast(1f)
+        plotBottom = padT + plotH
+
+        val xScale = plotW / 240f
+        val yInvSpan = 1.0 / span
+
+        midX = padL + 120f * xScale
+        midY = padT + (((maxP - preClose) * yInvSpan).toFloat() * plotH)
+        trigY = if (!activeTrigger.isNaN()) {
+            padT + (((maxP - activeTrigger) * yInvSpan).toFloat() * plotH)
+        } else {
+            Float.NaN
+        }
+
+        val count = pointCount
+        val xs = FloatArray(count)
+        val ys = FloatArray(count)
+        for (i in 0 until count) {
+            xs[i] = padL + slots[i] * xScale
+            ys[i] = padT + (((maxP - prices[i]) * yInvSpan).toFloat() * plotH)
+        }
+        val firstX = xs[0]
+        lastX = xs[count - 1]
+        lastY = ys[count - 1]
+
+        pricePath.reset()
+        appendSmoothCurve(pricePath, xs, ys, count, moveFirst = true)
+
+        areaPath.reset()
+        areaPath.moveTo(firstX, midY)
+        appendSmoothCurve(areaPath, xs, ys, count, moveFirst = false)
+        areaPath.lineTo(lastX, midY)
+        areaPath.close()
+
+        var avgCount = 0
+        for (i in 0 until count) {
+            val a = avgs[i]
+            if (!a.isNaN()) {
+                xs[avgCount] = padL + slots[i] * xScale
+                ys[avgCount] = padT + (((maxP - a) * yInvSpan).toFloat() * plotH)
+                avgCount++
+            }
+        }
+        hasAvgPath = avgCount >= 2
+        if (hasAvgPath) {
+            avgPath.reset()
+            appendSmoothCurve(avgPath, xs, ys, avgCount, moveFirst = true)
+        }
+
+        aboveShader = LinearGradient(
+            0f, padT, 0f, midY,
+            AppTheme.alpha(p.danger, if (p.dark) 0x28 else 0x20),
+            AppTheme.alpha(p.danger, 0x02),
+            Shader.TileMode.CLAMP,
+        )
+        belowShader = LinearGradient(
+            0f, midY, 0f, plotBottom,
+            AppTheme.alpha(p.safe, 0x02),
+            AppTheme.alpha(p.safe, if (p.dark) 0x28 else 0x20),
+            Shader.TileMode.CLAMP,
+        )
+        cachedTextSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            9.5f,
+            resources.displayMetrics,
+        )
+        cachedWidth = width
+        cachedHeight = height
+        cachedPaletteId = p.id
+        geometryDirty = false
+    }
+
+    private fun appendSmoothCurve(target: Path, xs: FloatArray, ys: FloatArray, count: Int, moveFirst: Boolean) {
+        if (count <= 0) return
+        if (moveFirst) target.moveTo(xs[0], ys[0]) else target.lineTo(xs[0], ys[0])
+        if (count == 1) return
+        if (count == 2) {
+            target.lineTo(xs[1], ys[1])
+            return
+        }
+        target.lineTo((xs[0] + xs[1]) * 0.5f, (ys[0] + ys[1]) * 0.5f)
+        val lastIdx = count - 1
+        for (i in 1 until lastIdx) {
+            val cx = xs[i]
+            val cy = ys[i]
+            target.quadTo(cx, cy, (cx + xs[i + 1]) * 0.5f, (cy + ys[i + 1]) * 0.5f)
+        }
+        target.lineTo(xs[lastIdx], ys[lastIdx])
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (preClose <= 0.0 || pointCount < 2) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val p = AppTheme.current
+        if (geometryDirty || cachedWidth != width || cachedHeight != height || cachedPaletteId != p.id) {
+            rebuildGeometry(w, h, p)
+        }
+
+        val d = resources.displayMetrics.density
 
         // Soft borderless rounded canvas backdrop
         rect.set(padL, padT, padL + plotW, plotBottom)
@@ -342,49 +470,10 @@ class IntradayChartView(context: Context) : View(context) {
         canvas.drawRoundRect(rect, 10f * d, 10f * d, backdropPaint)
 
         // Midday divider + preClose center dashed baseline
-        val midX = xOf(120f)
-        val midY = yOf(preClose)
         dashPaint.strokeWidth = 0.8f * d
         dashPaint.color = AppTheme.alpha(p.borderStrong, if (p.dark) 0x70 else 0x85)
         canvas.drawLine(midX, padT + 4f * d, midX, plotBottom - 4f * d, dashPaint)
         canvas.drawLine(padL + 4f * d, midY, padL + plotW - 4f * d, midY, dashPaint)
-
-        // Smooth price line + area path closed along preClose (midY)
-        val priceCoords = points.map { xOf(it.slot) to yOf(it.price) }
-        val firstX = priceCoords.first().first
-        val lastX = priceCoords.last().first
-        val lastY = priceCoords.last().second
-
-        pricePath.reset()
-        appendSmoothCurve(pricePath, priceCoords, moveFirst = true)
-
-        areaPath.reset()
-        areaPath.moveTo(firstX, midY)
-        appendSmoothCurve(areaPath, priceCoords, moveFirst = false)
-        areaPath.lineTo(lastX, midY)
-        areaPath.close()
-
-        if (shaderHeight != plotH || shaderTop != padT || shaderMid != midY ||
-            shaderDanger != p.danger || shaderSafe != p.safe
-        ) {
-            shaderHeight = plotH
-            shaderTop = padT
-            shaderMid = midY
-            shaderDanger = p.danger
-            shaderSafe = p.safe
-            aboveShader = LinearGradient(
-                0f, padT, 0f, midY,
-                AppTheme.alpha(p.danger, if (p.dark) 0x28 else 0x20),
-                AppTheme.alpha(p.danger, 0x02),
-                Shader.TileMode.CLAMP,
-            )
-            belowShader = LinearGradient(
-                0f, midY, 0f, plotBottom,
-                AppTheme.alpha(p.safe, 0x02),
-                AppTheme.alpha(p.safe, if (p.dark) 0x28 else 0x20),
-                Shader.TileMode.CLAMP,
-            )
-        }
 
         // Above preClose: red fill & red curve
         canvas.save()
@@ -407,48 +496,39 @@ class IntradayChartView(context: Context) : View(context) {
         canvas.restore()
 
         // Optional tight trigger redline inside intraday band
-        if (trig != null) {
-            val trigY = yOf(trig)
+        if (!trigY.isNaN()) {
             triggerPaint.color = AppTheme.alpha(p.danger, 0xB8)
             triggerPaint.strokeWidth = 1.05f * d
             canvas.drawLine(padL + 4f * d, trigY, padL + plotW - 4f * d, trigY, triggerPaint)
         }
 
         // VWAP avg line (when available)
-        val avgCoords = points.mapNotNull { pt -> pt.avgPrice?.let { xOf(pt.slot) to yOf(it) } }
-        if (avgCoords.size >= 2) {
-            avgPath.reset()
-            appendSmoothCurve(avgPath, avgCoords, moveFirst = true)
+        if (hasAvgPath) {
             avgPaint.color = AppTheme.alpha(p.warn, 0xE6)
             avgPaint.strokeWidth = 1.2f * d
             canvas.drawPath(avgPath, avgPaint)
         }
 
         // Endpoint halo + dot
-        val last = points.last()
-        val endColor = if (last.price >= preClose) p.danger else p.safe
+        val endColor = if (lastPriceAbovePreClose) p.danger else p.safe
         dotPaint.color = AppTheme.alpha(endColor, 0x2E)
         canvas.drawCircle(lastX, lastY, 5.2f * d, dotPaint)
         dotPaint.color = endColor
         canvas.drawCircle(lastX, lastY, 2.5f * d, dotPaint)
 
         // Price, pct, and time labels
-        textPaint.textSize = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_SP,
-            9.5f,
-            resources.displayMetrics,
-        )
+        textPaint.textSize = cachedTextSize
         textPaint.color = AppTheme.alpha(p.muted, 0xD8)
         val topTextY = padT + 11f * d
         val botTextY = plotBottom - 4.5f * d
 
         textPaint.textAlign = Paint.Align.LEFT
-        canvas.drawText(f2(maxP), padL + 6f * d, topTextY, textPaint)
-        canvas.drawText(f2(minP), padL + 6f * d, botTextY, textPaint)
+        canvas.drawText(maxPLabel, padL + 6f * d, topTextY, textPaint)
+        canvas.drawText(minPLabel, padL + 6f * d, botTextY, textPaint)
 
         textPaint.textAlign = Paint.Align.RIGHT
-        canvas.drawText("+${f2(pctSpan)}%", padL + plotW - 6f * d, topTextY, textPaint)
-        canvas.drawText("-${f2(pctSpan)}%", padL + plotW - 6f * d, botTextY, textPaint)
+        canvas.drawText(posPctLabel, padL + plotW - 6f * d, topTextY, textPaint)
+        canvas.drawText(negPctLabel, padL + plotW - 6f * d, botTextY, textPaint)
 
         val axisY = h - 3f * d
         textPaint.textAlign = Paint.Align.LEFT
@@ -459,18 +539,18 @@ class IntradayChartView(context: Context) : View(context) {
         canvas.drawText("15:00", padL + plotW - 4f * d, axisY, textPaint)
     }
 
-    private fun slotOf(hhmm: String): Float? {
-        val parts = hhmm.split(':')
-        if (parts.size != 2) return null
-        val hh = parts[0].toIntOrNull() ?: return null
-        val mm = parts[1].toIntOrNull() ?: return null
-        val mins = hh * 60 + mm
+    private fun slotOf(hhmm: String): Float {
+        if (hhmm.length != 5 || hhmm[2] != ':') return -1f
+        val h0 = hhmm[0].code - '0'.code
+        val h1 = hhmm[1].code - '0'.code
+        val m0 = hhmm[3].code - '0'.code
+        val m1 = hhmm[4].code - '0'.code
+        if ((h0 or h1 or m0 or m1) < 0 || h0 > 9 || h1 > 9 || m0 > 9 || m1 > 9) return -1f
+        val mins = (h0 * 10 + h1) * 60 + (m0 * 10 + m1)
         return when (mins) {
             in 570..690 -> (mins - 570).toFloat()
             in 780..900 -> (120 + (mins - 780)).toFloat()
-            else -> null
+            else -> -1f
         }
     }
-
-    private fun f2(v: Double): String = String.format(Locale.US, "%.2f", v)
 }

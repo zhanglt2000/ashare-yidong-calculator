@@ -18,6 +18,7 @@ import com.yidong.calc.R
 import com.yidong.calc.data.IntradaySeries
 import com.yidong.calc.engine.DodgeAnalysis
 import com.yidong.calc.engine.DodgeOutcome
+import com.yidong.calc.engine.FastNumberFormat
 import com.yidong.calc.engine.PriceDisplay
 import com.yidong.calc.engine.TailStrategy
 import com.yidong.calc.engine.WindowResult
@@ -25,7 +26,6 @@ import com.yidong.calc.engine.YidongResult
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 /**
  * Renders [YidongResult] as structured financial instrument cards:
@@ -80,7 +80,7 @@ object StructuredReportView {
             )
         }
 
-        val shanghaiToday = LocalDate.now(ZoneId.of("Asia/Shanghai")).format(DateTimeFormatter.BASIC_ISO_DATE)
+        val shanghaiToday = LocalDate.now(shanghaiZone).format(DateTimeFormatter.BASIC_ISO_DATE)
         val isFutureSession = result.baselineDate != null && result.today != null && result.today > shanghaiToday
         val targetLabel = if (isFutureSession) shortMd(result.today!!) else "今日"
         val nextLabel = if (isFutureSession) {
@@ -99,6 +99,7 @@ object StructuredReportView {
         return root
     }
 
+    private val shanghaiZone: ZoneId = ZoneId.of("Asia/Shanghai")
     private val tabularRegular: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
     private val tabularMedium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     private val tabularBold: Typeface = Typeface.create("sans-serif", Typeface.BOLD)
@@ -1471,9 +1472,25 @@ object StructuredReportView {
 
     private fun highlightNumbers(text: String, color: Int): CharSequence {
         val spanned = SpannableString(text)
-        for (m in Regex("""\d+天|\d+个满板""").findAll(text)) {
-            spanned.setSpan(StyleSpan(Typeface.BOLD), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            spanned.setSpan(ForegroundColorSpan(color), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val len = text.length
+        var i = 0
+        while (i < len) {
+            if (text[i] in '0'..'9') {
+                val start = i
+                while (i < len && text[i] in '0'..'9') i++
+                val matchEnd = when {
+                    i < len && text[i] == '天' -> i + 1
+                    i + 3 <= len && text[i] == '个' && text[i + 1] == '满' && text[i + 2] == '板' -> i + 3
+                    else -> -1
+                }
+                if (matchEnd > start) {
+                    spanned.setSpan(StyleSpan(Typeface.BOLD), start, matchEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    spanned.setSpan(ForegroundColorSpan(color), start, matchEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    i = matchEnd
+                }
+            } else {
+                i++
+            }
         }
         return spanned
     }
@@ -1487,12 +1504,9 @@ object StructuredReportView {
     private fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).toInt()
 
-    private fun f0(value: Double): String = String.format(Locale.US, "%.0f", value)
-    private fun f1(value: Double): String = String.format(Locale.US, "%.1f", value)
-    private fun f2(value: Double): String = String.format(Locale.US, "%.2f", value)
-    private fun f3Trim(value: Double): String {
-        val raw = String.format(Locale.US, "%.3f", value)
-        return if (raw.endsWith("0")) raw.dropLast(1) else raw
-    }
-    private fun signed2(value: Double): String = String.format(Locale.US, "%+.2f", value)
+    private fun f0(value: Double): String = FastNumberFormat.f0HalfUp(value)
+    private fun f1(value: Double): String = FastNumberFormat.f1HalfUp(value)
+    private fun f2(value: Double): String = FastNumberFormat.f2HalfUp(value)
+    private fun f3Trim(value: Double): String = FastNumberFormat.f3TrimHalfUp(value)
+    private fun signed2(value: Double): String = FastNumberFormat.signed2HalfUp(value)
 }

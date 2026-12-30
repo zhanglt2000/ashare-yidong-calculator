@@ -2,9 +2,14 @@ package com.yidong.calc.ui
 
 import android.content.Context
 import com.yidong.calc.data.CalendarCoverageException
+import com.yidong.calc.data.DailyBar as DataDailyBar
+import com.yidong.calc.data.FallbackIntradayDataSource
+import com.yidong.calc.data.FallbackRealtimeRepository
 import com.yidong.calc.data.HistoricalDataSource
 import com.yidong.calc.data.HistoricalRequest
 import com.yidong.calc.data.HistoricalSeries
+import com.yidong.calc.data.IntradayDataSource
+import com.yidong.calc.data.IntradaySeries
 import com.yidong.calc.data.JavaNetHttpTransport
 import com.yidong.calc.data.MarketDataException
 import com.yidong.calc.data.MarketDataSource
@@ -13,29 +18,34 @@ import com.yidong.calc.data.PriceAdjustment
 import com.yidong.calc.data.RealtimeQuoteRepository
 import com.yidong.calc.data.RealtimeRequest
 import com.yidong.calc.data.RealtimeSnapshot
+import com.yidong.calc.data.TencentDailyDataSource
 import com.yidong.calc.data.TradingCalendarJson
 import com.yidong.calc.data.TradingCalendarSource
-import com.yidong.calc.data.FallbackIntradayDataSource
-import com.yidong.calc.data.FallbackRealtimeRepository
-import com.yidong.calc.data.IntradayDataSource
-import com.yidong.calc.data.IntradaySeries
-import com.yidong.calc.data.TencentDailyDataSource
 import com.yidong.calc.engine.DailyBar as EngineDailyBar
 import com.yidong.calc.engine.IndexRealtimeQuote as EngineIndexRealtimeQuote
 import com.yidong.calc.engine.RealtimeQuote as EngineRealtimeQuote
-import com.yidong.calc.engine.TradingCalendar as EngineTradingCalendar
 import com.yidong.calc.engine.YidongConventions
 import com.yidong.calc.engine.YidongEngine
 import com.yidong.calc.engine.YidongInput
 import com.yidong.calc.engine.YidongReportFormatter
+import java.io.File
 import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val CALENDAR_ASSET = "trade_calendar.json"
 private const val HISTORY_LIMIT = 120
 private const val MIN_INDEX_HISTORY = 31
+private const val HISTORY_CACHE_MAX_ENTRIES = 64
+private const val DISK_CACHE_MAX_FILES = 32
 
 /** Loads the build-time trading calendar bundled in the APK. */
 class AndroidAssetTradingCalendarSource(context: Context) : TradingCalendarSource {
@@ -61,6 +71,7 @@ object MarketSessionPolicy {
     private val shanghaiZone = ZoneId.of("Asia/Shanghai")
     private val ymd = DateTimeFormatter.BASIC_ISO_DATE
     private val realtimeStart = LocalTime.of(9, 15)
+    private val boardCutoff = LocalTime.of(15, 0)
     private val dailyCloseReady = LocalTime.of(15, 30)
     private val nextSessionStart = LocalTime.of(15, 31)
 
@@ -72,9 +83,8 @@ object MarketSessionPolicy {
         val now = Instant.ofEpochMilli(requestedAtEpochMillis).atZone(shanghaiZone)
         val date = now.toLocalDate().format(ymd)
         calendar.requireCoveredThrough(date)
-        if (calendar.isOpen(date) && now.toLocalTime() < LocalTime.of(15, 0)) return date
-        // The engine will skip only the path if the future calendar is exhausted.
-        return calendar.openDates.firstOrNull { it > date }
+        if (calendar.isOpenNormalized(date) && now.toLocalTime() < boardCutoff) return date
+        return calendar.firstOpenAfter(date)
             ?: now.toLocalDate().plusDays(1).format(ymd)
     }
 
@@ -86,10 +96,10 @@ object MarketSessionPolicy {
         val currentDate = now.toLocalDate().format(ymd)
         calendar.requireCoveredThrough(currentDate)
 
-        val isOpenToday = calendar.isOpen(currentDate)
+        val isOpenToday = calendar.isOpenNormalized(currentDate)
         val currentTime = now.toLocalTime()
         if (isOpenToday && currentTime < realtimeStart) {
-            val previous = calendar.openDates.lastOrNull { it < currentDate }
+            val previous = calendar.lastOpenBefore(currentDate)
                 ?: throw CalendarCoverageException("交易日历缺少 $currentDate 之前的交易日")
             return MarketEvaluationDate(
                 asOfDateYmd = previous,
@@ -99,11 +109,11 @@ object MarketSessionPolicy {
             )
         }
 
-        val asOfDate = calendar.openDates.lastOrNull { it <= currentDate }
+        val asOfDate = calendar.lastOpenOnOrBefore(currentDate)
             ?: throw CalendarCoverageException("交易日历无法定位 $currentDate 的最近交易日")
         val isolate = isOpenToday && currentTime < dailyCloseReady
         val targetDate = if (!isOpenToday || currentTime >= nextSessionStart) {
-            calendar.openDates.firstOrNull { it > currentDate } ?: asOfDate
+            calendar.firstOpenAfter(currentDate) ?: asOfDate
         } else {
             asOfDate
         }
@@ -114,52 +124,288 @@ object MarketSessionPolicy {
             targetDateYmd = targetDate,
         )
     }
+
+    /** Combined evaluation + board-start computation with a single Instant->ZonedDateTime conversion. */
+    internal fun resolveSession(
+        calendar: com.yidong.calc.data.TradingCalendar,
+        requestedAtEpochMillis: Long,
+    ): Pair<MarketEvaluationDate, String> {
+        val now = Instant.ofEpochMilli(requestedAtEpochMillis).atZone(shanghaiZone)
+        val localDate = now.toLocalDate()
+        val currentDate = formatYmd(localDate.year, localDate.monthValue, localDate.dayOfMonth)
+        calendar.requireCoveredThrough(currentDate)
+
+        val isOpenToday = calendar.isOpenNormalized(currentDate)
+        val currentTime = now.toLocalTime()
+        val boardStart = if (isOpenToday && currentTime < boardCutoff) {
+            currentDate
+        } else {
+            calendar.firstOpenAfter(currentDate)
+                ?: localDate.plusDays(1).let { formatYmd(it.year, it.monthValue, it.dayOfMonth) }
+        }
+        val evaluation = if (isOpenToday && currentTime < realtimeStart) {
+            val previous = calendar.lastOpenBefore(currentDate)
+                ?: throw CalendarCoverageException("交易日历缺少 $currentDate 之前的交易日")
+            MarketEvaluationDate(
+                asOfDateYmd = previous,
+                isolateAsOfDateBar = false,
+                allowRealtime = false,
+                targetDateYmd = currentDate,
+            )
+        } else {
+            val asOfDate = calendar.lastOpenOnOrBefore(currentDate)
+                ?: throw CalendarCoverageException("交易日历无法定位 $currentDate 的最近交易日")
+            val isolate = isOpenToday && currentTime < dailyCloseReady
+            val targetDate = if (!isOpenToday || currentTime >= nextSessionStart) {
+                calendar.firstOpenAfter(currentDate) ?: asOfDate
+            } else {
+                asOfDate
+            }
+            MarketEvaluationDate(
+                asOfDateYmd = asOfDate,
+                isolateAsOfDateBar = isolate,
+                allowRealtime = isOpenToday,
+                targetDateYmd = targetDate,
+            )
+        }
+        return evaluation to boardStart
+    }
+
+    private fun formatYmd(year: Int, month: Int, day: Int): String {
+        val b = ByteArray(8)
+        b[0] = ('0'.code + year / 1000).toByte()
+        b[1] = ('0'.code + (year / 100) % 10).toByte()
+        b[2] = ('0'.code + (year / 10) % 10).toByte()
+        b[3] = ('0'.code + year % 10).toByte()
+        b[4] = ('0'.code + month / 10).toByte()
+        b[5] = ('0'.code + month % 10).toByte()
+        b[6] = ('0'.code + day / 10).toByte()
+        b[7] = ('0'.code + day % 10).toByte()
+        return String(b, Charsets.ISO_8859_1)
+    }
+}
+
+/** Shared bounded daemon IO pool so concurrent stock/index/realtime/intraday fetches reuse threads cleanly. */
+internal object MarketIoPool {
+    private val threadId = AtomicInteger(1)
+    val executor: ThreadPoolExecutor = ThreadPoolExecutor(
+        4,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(runnable, "yidong-io-${threadId.getAndIncrement()}").apply {
+            isDaemon = true
+        }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
+}
+
+/**
+ * Lightweight fail-closed disk cache in app-private cacheDir for finalized daily bars only.
+ * Keyed by `(code, adjustment, asOfDateYmd, isolateAsOfDateBar)` so stale trading days
+ * never bleed across sessions, and realtime quotes are never persisted.
+ */
+internal class DailyHistoryDiskCache(cacheRoot: File) {
+    private val dir = File(cacheRoot, "yidong_hist_v1")
+
+    fun get(
+        code: String,
+        adjustment: PriceAdjustment,
+        asOfDateYmd: String,
+        isolateAsOfDateBar: Boolean,
+        minimumCompletedBars: Int,
+    ): HistoricalSeries? {
+        val file = fileFor(code, adjustment, asOfDateYmd, isolateAsOfDateBar)
+        if (!file.isFile) return null
+        return try {
+            val lines = file.readLines(Charsets.UTF_8)
+            if (lines.size < 2) return null
+            val header = lines[0].split('|')
+            if (header.size != 6 || header[0] != "v1") return null
+            if (header[1] != code || header[2] != adjustment.name || header[3] != asOfDateYmd) return null
+            if (header[4] != isolateAsOfDateBar.toString()) return null
+            val source = MarketDataSource.valueOf(header[5])
+            val bars = ArrayList<DataDailyBar>(lines.size - 1)
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                if (line.isEmpty()) continue
+                val parts = line.split(',')
+                if (parts.size < 5) return null
+                val vol = parts.getOrNull(5)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                val amt = parts.getOrNull(6)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                bars.add(
+                    DataDailyBar(
+                        dateYmd = parts[0],
+                        open = parts[1].toDouble(),
+                        close = parts[2].toDouble(),
+                        high = parts[3].toDouble(),
+                        low = parts[4].toDouble(),
+                        volume = vol,
+                        amount = amt,
+                    ),
+                )
+            }
+            if (bars.size < minimumCompletedBars) return null
+            HistoricalSeries(
+                code = code,
+                adjustment = adjustment,
+                asOfDateYmd = asOfDateYmd,
+                completedBars = bars,
+                asOfDateBar = null,
+                source = source,
+                fetchedAtMillis = file.lastModified().coerceAtLeast(0L),
+                isolateAsOfDateBar = isolateAsOfDateBar,
+            )
+        } catch (_: Exception) {
+            runCatching { file.delete() }
+            null
+        }
+    }
+
+    fun put(series: HistoricalSeries) {
+        try {
+            if (!dir.exists()) dir.mkdirs()
+            val file = fileFor(
+                series.canonicalCode,
+                series.adjustment,
+                series.normalizedAsOfDateYmd,
+                series.isolateAsOfDateBar,
+            )
+            val tmp = File(dir, "${file.name}.tmp")
+            val sb = StringBuilder(series.completedBars.size * 48 + 64)
+            sb.append("v1|").append(series.canonicalCode).append('|')
+                .append(series.adjustment.name).append('|')
+                .append(series.normalizedAsOfDateYmd).append('|')
+                .append(series.isolateAsOfDateBar).append('|')
+                .append(series.source.name).append('\n')
+            for (bar in series.completedBars) {
+                sb.append(bar.normalizedDateYmd).append(',')
+                    .append(bar.open).append(',')
+                    .append(bar.close).append(',')
+                    .append(bar.high).append(',')
+                    .append(bar.low).append(',')
+                bar.volume?.let { sb.append(it) }
+                sb.append(',')
+                bar.amount?.let { sb.append(it) }
+                sb.append('\n')
+            }
+            tmp.writeText(sb.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(sb.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+            pruneIfNeeded(series.normalizedAsOfDateYmd)
+        } catch (_: Exception) {
+            // Disk cache is strictly opportunistic.
+        }
+    }
+
+    private fun pruneIfNeeded(currentAsOfYmd: String) {
+        val files = dir.listFiles() ?: return
+        if (files.size <= DISK_CACHE_MAX_FILES) return
+        val keep = ArrayList<File>(files.size)
+        for (f in files) {
+            if (!f.name.contains("_${currentAsOfYmd}_")) {
+                f.delete()
+            } else {
+                keep.add(f)
+            }
+        }
+        if (keep.size > DISK_CACHE_MAX_FILES) {
+            keep.sortBy { it.lastModified() }
+            for (i in 0 until keep.size - DISK_CACHE_MAX_FILES) {
+                keep[i].delete()
+            }
+        }
+    }
+
+    private fun fileFor(
+        code: String,
+        adjustment: PriceAdjustment,
+        asOfDateYmd: String,
+        isolate: Boolean,
+    ): File {
+        val safeCode = code.replace('.', '_')
+        return File(dir, "${safeCode}_${adjustment.name}_${asOfDateYmd}_${if (isolate) 1 else 0}.txt")
+    }
 }
 
 /**
  * Full local pipeline: bundled calendar + direct market feeds + deterministic Kotlin engine.
  * No FC URL, cloud function, API token, or server-side calculation is involved.
  */
-class LocalAnalysisController(
+class LocalAnalysisController private constructor(
     private val calendarSource: TradingCalendarSource,
     private val realtimeRepository: RealtimeQuoteRepository,
     private val historicalDataSource: HistoricalDataSource,
-    private val intradayDataSource: IntradayDataSource? = null,
+    private val intradayDataSource: IntradayDataSource?,
+    private val diskCache: DailyHistoryDiskCache?,
+    private val parallelIo: Boolean,
 ) : AnalysisController {
+
+    constructor(
+        calendarSource: TradingCalendarSource,
+        realtimeRepository: RealtimeQuoteRepository,
+        historicalDataSource: HistoricalDataSource,
+        intradayDataSource: IntradayDataSource? = null,
+    ) : this(
+        calendarSource = calendarSource,
+        realtimeRepository = realtimeRepository,
+        historicalDataSource = historicalDataSource,
+        intradayDataSource = intradayDataSource,
+        diskCache = null,
+        parallelIo = historicalDataSource is TencentDailyDataSource,
+    )
 
     constructor(context: Context) : this(
         calendarSource = AndroidAssetTradingCalendarSource(context),
-        realtimeRepository = FallbackRealtimeRepository(JavaNetHttpTransport()),
-        historicalDataSource = TencentDailyDataSource(JavaNetHttpTransport()),
-        intradayDataSource = FallbackIntradayDataSource(JavaNetHttpTransport()),
+        realtimeRepository = FallbackRealtimeRepository(JavaNetHttpTransport.shared),
+        historicalDataSource = TencentDailyDataSource(JavaNetHttpTransport.shared),
+        intradayDataSource = FallbackIntradayDataSource(JavaNetHttpTransport.shared),
+        diskCache = DailyHistoryDiskCache(context.applicationContext.cacheDir),
+        parallelIo = true,
     )
 
-    private data class CachedHistories(
-        val stockCode: String,
-        val indexCode: String,
+    private data class HistoryCacheKey(
+        val code: String,
+        val adjustment: PriceAdjustment,
         val asOfDateYmd: String,
         val isolateAsOfDateBar: Boolean,
-        val stockHistory: HistoricalSeries,
-        val indexHistory: HistoricalSeries,
     )
 
-    @Volatile
-    private var lastHistories: CachedHistories? = null
+    private data class CachedSeries(
+        val series: HistoricalSeries,
+        val engineBars: List<EngineDailyBar>,
+    )
+
+    private val historyCacheLock = Any()
+    private val historyCache = object : LinkedHashMap<HistoryCacheKey, CachedSeries>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<HistoryCacheKey, CachedSeries>?): Boolean =
+            size > HISTORY_CACHE_MAX_ENTRIES
+    }
 
     private val calendar by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { calendarSource.load() }
 
+    /** Pre-loads the bundled trading calendar off the UI thread so the first query has zero startup penalty. */
+    fun warmupCalendar() {
+        calendar
+    }
+
     override fun calculate(request: AnalysisRequest): AnalysisResult {
-        return runPipeline(request, reuseHistory = false)
+        return runPipeline(request)
     }
 
-    /** Refreshes realtime quote + intraday minute chart, reusing same-session daily bars when available. */
+    /** Refreshes realtime quote + intraday minute chart, reusing finalized daily bars when available. */
     fun refresh(request: AnalysisRequest): AnalysisResult {
-        return runPipeline(request, reuseHistory = true)
+        return runPipeline(request)
     }
 
-    private fun runPipeline(request: AnalysisRequest, reuseHistory: Boolean): AnalysisResult {
+    private fun runPipeline(request: AnalysisRequest): AnalysisResult {
         return try {
-            calculateLocal(request, reuseHistory)
+            calculateLocal(request)
         } catch (error: CalendarCoverageException) {
             AnalysisResult.Unavailable(
                 "本地交易日历覆盖不足：${error.message}。请更新应用内 trade_calendar.json。",
@@ -171,51 +417,78 @@ class LocalAnalysisController(
         }
     }
 
-    private fun calculateLocal(request: AnalysisRequest, reuseHistory: Boolean): AnalysisResult {
+    private fun calculateLocal(request: AnalysisRequest): AnalysisResult {
         val stockCode = MarketSymbols.canonicalCode(request.normalizedCode)
         val indexCode = YidongConventions.inferIndexCode(stockCode)
-        val evaluation = MarketSessionPolicy.evaluationDate(calendar, request.requestedAtEpochMillis)
+        val cal = calendar
+        val (evaluation, boardStartDate) = MarketSessionPolicy.resolveSession(cal, request.requestedAtEpochMillis)
 
-        val cached = if (reuseHistory) lastHistories else null
-        val (stockHistory, indexHistory) = if (
-            cached != null &&
-            cached.stockCode == stockCode &&
-            cached.indexCode == indexCode &&
-            cached.asOfDateYmd == evaluation.asOfDateYmd &&
-            cached.isolateAsOfDateBar == evaluation.isolateAsOfDateBar
-        ) {
-            cached.stockHistory to cached.indexHistory
+        val stockKey = HistoryCacheKey(stockCode, PriceAdjustment.QFQ, evaluation.asOfDateYmd, evaluation.isolateAsOfDateBar)
+        val indexKey = HistoryCacheKey(indexCode, PriceAdjustment.NONE, evaluation.asOfDateYmd, evaluation.isolateAsOfDateBar)
+
+        val cachedStock = lookupHistoryCache(stockKey, minimumCompletedBars = 1)
+        val cachedIndex = lookupHistoryCache(indexKey, minimumCompletedBars = MIN_INDEX_HISTORY)
+
+        // Intraday minute charts only exist for the active session, never for a future preview targetDate.
+        val shouldFetchIntraday = intradayDataSource != null && evaluation.targetDateYmd == evaluation.asOfDateYmd
+
+        val stockEntry: CachedSeries
+        val indexEntry: CachedSeries
+        val quoteSnapshot: RealtimeSnapshot?
+        var prefetchedIntradaySeries: Future<IntradaySeries?>? = null
+        var prefetchedIntradayRaw: Future<FallbackIntradayDataSource.PrimaryPrefetchResult>? = null
+
+        val totalJobs = (if (cachedStock == null) 1 else 0) +
+            (if (cachedIndex == null) 1 else 0) +
+            1 +
+            (if (shouldFetchIntraday) 1 else 0)
+
+        if (parallelIo && totalJobs > 1) {
+            val stockFuture: Future<CachedSeries>? = if (cachedStock == null) {
+                MarketIoPool.executor.submit(Callable {
+                    fetchAndCacheHistory(
+                        key = stockKey,
+                        minimumCompletedBars = 1,
+                    )
+                })
+            } else {
+                null
+            }
+            val indexFuture: Future<CachedSeries>? = if (cachedIndex == null) {
+                MarketIoPool.executor.submit(Callable {
+                    fetchAndCacheHistory(
+                        key = indexKey,
+                        minimumCompletedBars = MIN_INDEX_HISTORY,
+                    )
+                })
+            } else {
+                null
+            }
+            if (shouldFetchIntraday) {
+                val cachedPreClose = cachedStock?.series?.completedBars?.lastOrNull()?.close
+                val intradaySrc = intradayDataSource
+                if (cachedPreClose != null && cachedPreClose > 0.0 && intradaySrc != null) {
+                    prefetchedIntradaySeries = MarketIoPool.executor.submit(Callable {
+                        fetchIntradayRawOrNull(intradaySrc, stockCode, cachedPreClose)
+                    })
+                } else if (intradaySrc is FallbackIntradayDataSource) {
+                    prefetchedIntradayRaw = MarketIoPool.executor.submit(Callable {
+                        intradaySrc.prefetchPrimaryRaw(stockCode)
+                    })
+                }
+            }
+            // Execute realtime on the caller thread while worker threads fetch history/intraday in parallel.
+            quoteSnapshot = fetchRealtimeOrNull(stockCode, indexCode)
+            stockEntry = cachedStock ?: unwrapFuture(stockFuture!!)
+            indexEntry = cachedIndex ?: unwrapFuture(indexFuture!!)
         } else {
-            val sHist = historicalDataSource.fetch(
-                HistoricalRequest(
-                    code = stockCode,
-                    adjustment = PriceAdjustment.QFQ,
-                    asOfDateYmd = evaluation.asOfDateYmd,
-                    limit = HISTORY_LIMIT,
-                    minimumCompletedBars = 1,
-                    isolateAsOfDateBar = evaluation.isolateAsOfDateBar,
-                ),
-            )
-            val iHist = historicalDataSource.fetch(
-                HistoricalRequest(
-                    code = indexCode,
-                    adjustment = PriceAdjustment.NONE,
-                    asOfDateYmd = evaluation.asOfDateYmd,
-                    limit = HISTORY_LIMIT,
-                    minimumCompletedBars = MIN_INDEX_HISTORY,
-                    isolateAsOfDateBar = evaluation.isolateAsOfDateBar,
-                ),
-            )
-            lastHistories = CachedHistories(
-                stockCode = stockCode,
-                indexCode = indexCode,
-                asOfDateYmd = evaluation.asOfDateYmd,
-                isolateAsOfDateBar = evaluation.isolateAsOfDateBar,
-                stockHistory = sHist,
-                indexHistory = iHist,
-            )
-            sHist to iHist
+            stockEntry = cachedStock ?: fetchAndCacheHistory(stockKey, minimumCompletedBars = 1)
+            indexEntry = cachedIndex ?: fetchAndCacheHistory(indexKey, minimumCompletedBars = MIN_INDEX_HISTORY)
+            quoteSnapshot = fetchRealtimeOrNull(stockCode, indexCode)
         }
+
+        val stockHistory = stockEntry.series
+        val indexHistory = indexEntry.series
 
         val stockDailyLags = stockHistory.completedBars.lastOrNull()
             ?.let { it.normalizedDateYmd < evaluation.asOfDateYmd }
@@ -224,10 +497,6 @@ class LocalAnalysisController(
             ?.let { it.normalizedDateYmd < evaluation.asOfDateYmd }
             ?: true
         val needsRealtime = stockDailyLags || indexDailyLags
-        // Fetch a quote snapshot even after the daily bars are complete so the
-        // report can display the stock name. Its prices are only allowed into
-        // the engine when the market-session policy actually needs realtime.
-        val quoteSnapshot = fetchRealtimeOrNull(stockCode, indexCode)
         val realtimeForCalculation = quoteSnapshot?.takeIf { needsRealtime && evaluation.allowRealtime }
         val stockQuote = realtimeForCalculation?.stock?.takeIf { stockDailyLags }
         val indexQuote = realtimeForCalculation?.index
@@ -236,9 +505,9 @@ class LocalAnalysisController(
             YidongInput(
                 stockCode = stockCode,
                 asOfDate = evaluation.asOfDateYmd,
-                calendar = EngineTradingCalendar(calendar.openDates),
-                stockBars = stockHistory.toEngineBars(),
-                indexBars = indexHistory.toEngineBars(),
+                calendar = cal.engineCalendar,
+                stockBars = stockEntry.engineBars,
+                indexBars = indexEntry.engineBars,
                 indexCode = indexCode,
                 stockName = quoteSnapshot?.stock?.name,
                 stockRealtime = stockQuote?.let {
@@ -263,16 +532,23 @@ class LocalAnalysisController(
                 },
                 dailySourceLabel = "${indexHistory.source.displayName}日线",
                 recentCloseSourceLabel = "${indexHistory.source.displayName}最近收盘",
-                boardStartDate = MarketSessionPolicy.boardStartDate(calendar, request.requestedAtEpochMillis),
+                boardStartDate = boardStartDate,
                 targetDate = evaluation.targetDateYmd,
             ),
         )
-        engineResult.error?.let { return AnalysisResult.Failure(it) }
+        engineResult.error?.let {
+            prefetchedIntradaySeries?.cancel(true)
+            prefetchedIntradayRaw?.cancel(true)
+            return AnalysisResult.Failure(it)
+        }
 
-        val intraday = fetchIntradayOrNull(
+        val intraday = resolveIntraday(
+            shouldFetch = shouldFetchIntraday && engineResult.baselineDate == null,
             stockCode = stockCode,
             fallbackPreClose = engineResult.preClose ?: quoteSnapshot?.stock?.preClose,
             expectedDateYmd = engineResult.today,
+            prefetchedSeries = prefetchedIntradaySeries,
+            prefetchedRaw = prefetchedIntradayRaw,
         )
 
         return AnalysisResult.Report(
@@ -295,18 +571,99 @@ class LocalAnalysisController(
         )
     }
 
-    private fun fetchIntradayOrNull(
+    private fun lookupHistoryCache(key: HistoryCacheKey, minimumCompletedBars: Int): CachedSeries? {
+        synchronized(historyCacheLock) {
+            val hit = historyCache[key]
+            if (hit != null && hit.series.completedBars.size >= minimumCompletedBars) {
+                return hit
+            }
+        }
+        val fromDisk = diskCache?.get(
+            code = key.code,
+            adjustment = key.adjustment,
+            asOfDateYmd = key.asOfDateYmd,
+            isolateAsOfDateBar = key.isolateAsOfDateBar,
+            minimumCompletedBars = minimumCompletedBars,
+        ) ?: return null
+        val entry = CachedSeries(fromDisk, fromDisk.toEngineBars())
+        synchronized(historyCacheLock) {
+            historyCache[key] = entry
+        }
+        return entry
+    }
+
+    private fun fetchAndCacheHistory(
+        key: HistoryCacheKey,
+        minimumCompletedBars: Int,
+    ): CachedSeries {
+        val series = historicalDataSource.fetch(
+            HistoricalRequest(
+                code = key.code,
+                adjustment = key.adjustment,
+                asOfDateYmd = key.asOfDateYmd,
+                limit = HISTORY_LIMIT,
+                minimumCompletedBars = minimumCompletedBars,
+                isolateAsOfDateBar = key.isolateAsOfDateBar,
+            ),
+        )
+        val entry = CachedSeries(series, series.toEngineBars())
+        // Only cache finalized series: intraday isolated bars (< today) or complete after-close bars (== asOfDate).
+        val isFinalized = key.isolateAsOfDateBar ||
+            series.completedBars.lastOrNull()?.normalizedDateYmd == key.asOfDateYmd
+        if (isFinalized) {
+            synchronized(historyCacheLock) {
+                historyCache[key] = entry
+            }
+            if (diskCache != null) {
+                MarketIoPool.executor.execute { diskCache.put(series) }
+            }
+        }
+        return entry
+    }
+
+    private fun resolveIntraday(
+        shouldFetch: Boolean,
         stockCode: String,
         fallbackPreClose: Double?,
         expectedDateYmd: String?,
+        prefetchedSeries: Future<IntradaySeries?>?,
+        prefetchedRaw: Future<FallbackIntradayDataSource.PrimaryPrefetchResult>?,
     ): IntradaySeries? {
+        if (!shouldFetch) {
+            prefetchedSeries?.cancel(true)
+            prefetchedRaw?.cancel(true)
+            return null
+        }
         val source = intradayDataSource ?: return null
         val preClose = fallbackPreClose?.takeIf { it.isFinite() && it > 0.0 } ?: return null
-        return try {
-            val series = source.fetch(stockCode, preClose)
-            if (expectedDateYmd == null || series.tradeDateYmd == expectedDateYmd) series else null
+        val series = try {
+            when {
+                prefetchedSeries != null -> prefetchedSeries.get()
+                prefetchedRaw != null && source is FallbackIntradayDataSource ->
+                    source.finishPrefetched(stockCode, prefetchedRaw.get(), preClose)
+                else -> source.fetch(stockCode, preClose)
+            }
         } catch (_: Exception) {
             null
+        } ?: return null
+        return if (expectedDateYmd == null || series.tradeDateYmd == expectedDateYmd) series else null
+    }
+
+    private fun fetchIntradayRawOrNull(
+        source: IntradayDataSource,
+        stockCode: String,
+        preClose: Double,
+    ): IntradaySeries? = try {
+        source.fetch(stockCode, preClose)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun <T> unwrapFuture(future: Future<T>): T {
+        return try {
+            future.get()
+        } catch (error: ExecutionException) {
+            throw (error.cause ?: error)
         }
     }
 
@@ -319,17 +676,26 @@ class LocalAnalysisController(
     }
 
     private fun HistoricalSeries.toEngineBars(): List<EngineDailyBar> {
-        return completedBars.mapIndexed { index, bar ->
-            EngineDailyBar(
-                tradeDate = bar.normalizedDateYmd,
-                close = bar.close,
-                preClose = completedBars.getOrNull(index - 1)?.close,
-                open = bar.open,
-                high = bar.high,
-                low = bar.low,
-                volume = bar.volume,
+        val bars = completedBars
+        val count = bars.size
+        val out = ArrayList<EngineDailyBar>(count)
+        var prevClose: Double? = null
+        for (i in 0 until count) {
+            val bar = bars[i]
+            out.add(
+                EngineDailyBar(
+                    tradeDate = bar.normalizedDateYmd,
+                    close = bar.close,
+                    preClose = prevClose,
+                    open = bar.open,
+                    high = bar.high,
+                    low = bar.low,
+                    volume = bar.volume,
+                ),
             )
+            prevClose = bar.close
         }
+        return out
     }
 
     private fun dataStatus(
@@ -340,19 +706,17 @@ class LocalAnalysisController(
         needsRealtime: Boolean,
         targetToday: String? = null,
     ): String {
-        val parts = linkedSetOf(
-            "本地引擎",
-            "个股${stockHistory.source.displayName}日线",
-            "指数${indexHistory.source.displayName}日线",
-        )
-        stockQuoteSource?.let { parts += "个股${it.displayName}实时" }
-        indexQuoteSource?.let { parts += "指数${it.displayName}实时" }
+        val sb = StringBuilder(64)
+        sb.append("本地引擎 · 个股").append(stockHistory.source.displayName)
+            .append("日线 · 指数").append(indexHistory.source.displayName).append("日线")
+        stockQuoteSource?.let { sb.append(" · 个股").append(it.displayName).append("实时") }
+        indexQuoteSource?.let { sb.append(" · 指数").append(it.displayName).append("实时") }
         if (needsRealtime && stockQuoteSource == null && indexQuoteSource == null) {
-            parts += "实时不可用·已降级"
+            sb.append(" · 实时不可用·已降级")
         }
         if (targetToday != null) {
-            parts += "测算日$targetToday"
+            sb.append(" · 测算日").append(targetToday)
         }
-        return parts.joinToString(" · ")
+        return sb.toString()
     }
 }

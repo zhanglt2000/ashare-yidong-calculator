@@ -43,17 +43,98 @@ data class IndexRealtimeQuote(
 data class TradingCalendar(
     val openTradeDates: List<String>,
 ) {
+    private val ymdInts: IntArray?
+    private val ymdCount: Int
+
     init {
-        require(openTradeDates.zipWithNext().all { (a, b) -> a < b }) {
-            "openTradeDates must be strictly ascending"
+        val pendingInts = pendingYmdInts.get()
+        if (pendingInts != null) {
+            ymdInts = pendingInts
+            ymdCount = pendingYmdCount.get() ?: openTradeDates.size
+        } else if (skipValidation.get() == true) {
+            ymdInts = null
+            ymdCount = openTradeDates.size
+        } else {
+            val n = openTradeDates.size
+            for (i in 1 until n) {
+                if (openTradeDates[i - 1] >= openTradeDates[i]) {
+                    throw IllegalArgumentException("openTradeDates must be strictly ascending")
+                }
+            }
+            ymdInts = null
+            ymdCount = n
         }
     }
 
-    fun through(inclusiveDate: String): List<String> =
-        openTradeDates.filter { it <= inclusiveDate }
+    /** O(log N) zero-copy view of open trade dates on or before [inclusiveDate]. */
+    fun through(inclusiveDate: String): List<String> {
+        val endIdx = indexOfLastOnOrBefore(inclusiveDate) + 1
+        return if (endIdx <= 0) emptyList() else openTradeDates.subList(0, endIdx)
+    }
 
-    fun lastOnOrBefore(date: String): String? =
-        openTradeDates.lastOrNull { it <= date }
+    /** O(log N) binary search for the last open date <= [date]. */
+    fun lastOnOrBefore(date: String): String? {
+        val pos = indexOfLastOnOrBefore(date)
+        return if (pos >= 0) openTradeDates[pos] else null
+    }
+
+    private fun binarySearchDate(date: String): Int {
+        val ints = ymdInts
+        if (ints != null && date.length == 8) {
+            val ymd = parse8Digits(date)
+            if (ymd >= 0) return java.util.Arrays.binarySearch(ints, 0, ymdCount, ymd)
+        }
+        return openTradeDates.binarySearch(date)
+    }
+
+    internal fun indexOfDate(date: String): Int = binarySearchDate(date)
+
+    internal fun indexOfLastOnOrBefore(date: String): Int {
+        val idx = binarySearchDate(date)
+        return if (idx >= 0) idx else (-idx - 1) - 1
+    }
+
+    internal fun indexOfFirstOnOrAfter(date: String): Int {
+        val idx = binarySearchDate(date)
+        val pos = if (idx >= 0) idx else (-idx - 1)
+        return if (pos < openTradeDates.size) pos else -1
+    }
+
+    private fun parse8Digits(s: String): Int {
+        var v = 0
+        for (i in 0 until 8) {
+            val d = s[i].code - '0'.code
+            if (d !in 0..9) return -1
+            v = v * 10 + d
+        }
+        return v
+    }
+
+    companion object {
+        private val skipValidation = ThreadLocal.withInitial { false }
+        private val pendingYmdInts = ThreadLocal<IntArray?>()
+        private val pendingYmdCount = ThreadLocal<Int?>()
+
+        internal fun fromValidated(dates: List<String>): TradingCalendar {
+            skipValidation.set(true)
+            return try {
+                TradingCalendar(dates)
+            } finally {
+                skipValidation.set(false)
+            }
+        }
+
+        internal fun fromValidatedInts(dates: List<String>, ints: IntArray, count: Int): TradingCalendar {
+            pendingYmdInts.set(ints)
+            pendingYmdCount.set(count)
+            return try {
+                TradingCalendar(dates)
+            } finally {
+                pendingYmdInts.remove()
+                pendingYmdCount.remove()
+            }
+        }
+    }
 }
 
 /**
